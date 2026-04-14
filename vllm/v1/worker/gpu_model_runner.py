@@ -3376,8 +3376,7 @@ class GPUModelRunner(
                 set_mm_embedding_modality(mm_embeds_item, mm_feature.modality)
                 mm_embeds_req.append(mm_embeds_item)
 
-            if (self.is_multimodal_pruning_enabled and self.uses_mrope
-                    and mm_embeds_req):
+            if self.is_multimodal_pruning_enabled and self.uses_mrope and mm_embeds_req:
                 assert req_state.mrope_positions is not None
                 should_sync_mrope_positions = True
                 old_mm_embeds_req = mm_embeds_req

@@ -600,7 +600,9 @@ class EngineArgs:
     video_pruning_method: str = MultiModalConfig.video_pruning_method
     image_pruning_rate: float | None = MultiModalConfig.image_pruning_rate
     extract_vit_attention_score: bool = MultiModalConfig.extract_vit_attention_score
-    vit_attention_score_layer_index: int = MultiModalConfig.vit_attention_score_layer_index
+    vit_attention_score_layer_index: int = (
+        MultiModalConfig.vit_attention_score_layer_index
+    )
     mm_tensor_ipc: MMTensorIPC = MultiModalConfig.mm_tensor_ipc
     mm_processor_device: MMProcessorDevice = "auto"
     mm_ipc_gpu_memory_gb: float = MultiModalConfig.mm_ipc_gpu_memory_gb
@@ -1365,8 +1367,7 @@ class EngineArgs:
             **multimodal_kwargs["video_pruning_method"],
         )
         multimodal_group.add_argument(
-            "--image-pruning-rate",
-            **multimodal_kwargs["image_pruning_rate"],
+            "--image-pruning-rate", **multimodal_kwargs["image_pruning_rate"]
         )
         multimodal_group.add_argument(
             "--extract-vit-attention-score",

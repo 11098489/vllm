@@ -278,9 +278,11 @@ class MultiModalConfig:
     Set to `0` (default) to disable frontend GPU multimodal memory gating."""
 
     def __post_init__(self):
-        if (self.image_pruning_rate is not None
-                and self.image_pruning_rate > 0.0
-                and not self.extract_vit_attention_score):
+        if (
+            self.image_pruning_rate is not None
+            and self.image_pruning_rate > 0.0
+            and not self.extract_vit_attention_score
+        ):
             self.extract_vit_attention_score = True
 
     @field_validator("limit_per_prompt", mode="before")
