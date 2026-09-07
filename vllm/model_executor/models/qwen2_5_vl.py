@@ -1439,6 +1439,9 @@ class Qwen2_5_VLForConditionalGeneration(
         self.is_multimodal_pruning_enabled = (
             multimodal_config.is_multimodal_pruning_enabled()
         )
+        self.is_video_pruning_enabled = (
+            multimodal_config.get_video_pruning_spec() is not None
+        )
 
         with self._mark_tower_model(vllm_config, {"image", "video"}):
             self.visual = Qwen2_5_VisionTransformer(
@@ -1818,7 +1821,7 @@ class Qwen2_5_VLForConditionalGeneration(
                 multimodal_embeddings += tuple(embeds_split)
             if modality == "video":
                 video_embeddings = self._process_video_input(multimodal_input)
-                if self.is_multimodal_pruning_enabled:
+                if self.is_video_pruning_enabled:
                     video_embeddings = self._postprocess_video_embeds_evs(
                         video_embeddings, multimodal_input
                     )

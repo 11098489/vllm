@@ -539,6 +539,7 @@ class GPUModelRunner(
         )
         # These will be overridden in load_model()
         self.is_multimodal_pruning_enabled = False
+        self.is_video_pruning_enabled = False
         self.requires_sequential_video_encoding = False
         # Set to True after init_routed_experts_capturer() completes.
         # Prevents routed experts code from running during profiling/dummy run.
@@ -3217,7 +3218,7 @@ class GPUModelRunner(
             # remove this hack.
             if (
                 (
-                    self.is_multimodal_pruning_enabled
+                    self.is_video_pruning_enabled
                     or self.requires_sequential_video_encoding
                 )
                 and modality == "video"
@@ -5523,6 +5524,10 @@ class GPUModelRunner(
             supports_multimodal_pruning(self.get_model())
             and mm_config is not None
             and mm_config.is_multimodal_pruning_enabled()
+        )
+        self.is_video_pruning_enabled = (
+            mm_config is not None
+            and mm_config.get_video_pruning_spec() is not None
         )
         self.requires_sequential_video_encoding = hasattr(
             self.get_model(), "requires_sequential_video_encoding"

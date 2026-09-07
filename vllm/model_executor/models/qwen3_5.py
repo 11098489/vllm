@@ -479,6 +479,9 @@ class Qwen3_5ForConditionalGeneration(Qwen3VLForConditionalGeneration, IsHybrid)
         self.is_multimodal_pruning_enabled = (
             multimodal_config.is_multimodal_pruning_enabled()
         )
+        self.is_video_pruning_enabled = (
+            multimodal_config.get_video_pruning_spec() is not None
+        )
         self.image_pruning_rate = multimodal_config.image_pruning_rate
         self.video_pruning_rate = self.multimodal_config.video_pruning_rate
         self._tokenizer = cached_tokenizer_from_config(vllm_config.model_config)
@@ -699,6 +702,9 @@ class Qwen3_5MoeForConditionalGeneration(
         self.use_data_parallel = multimodal_config.mm_encoder_tp_mode == "data"
         self.is_multimodal_pruning_enabled = (
             multimodal_config.is_multimodal_pruning_enabled()
+        )
+        self.is_video_pruning_enabled = (
+            multimodal_config.get_video_pruning_spec() is not None
         )
         self.image_pruning_rate = multimodal_config.image_pruning_rate
         self.video_pruning_rate = self.multimodal_config.video_pruning_rate

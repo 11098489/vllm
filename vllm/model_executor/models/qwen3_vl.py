@@ -1840,6 +1840,7 @@ class Qwen3VLForConditionalGeneration(
         self.is_multimodal_pruning_enabled = (
             multimodal_config.is_multimodal_pruning_enabled()
         )
+        self.is_video_pruning_enabled = pruning_spec is not None
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "model"):
         super().__init__()
@@ -2978,7 +2979,7 @@ class Qwen3VLForConditionalGeneration(
                 multimodal_embeddings.extend(embeds_split)
             if modality == "video":
                 video_embeddings = self._process_video_input(multimodal_input)
-                if self.is_multimodal_pruning_enabled:
+                if self.is_video_pruning_enabled:
                     video_embeddings = self._postprocess_video_embeds_evs(
                         video_embeddings, multimodal_input
                     )

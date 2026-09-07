@@ -552,6 +552,13 @@ class MultiModalConfig:
             and VIDEO_LOADER_REGISTRY.backend_requires_gpu(codec_backend)
         )
 
+    def is_image_pruning_enabled(self) -> bool:
+        """Return True when attention-based image token pruning is active."""
+        return (
+            self.image_pruning_rate is not None
+            and self.image_pruning_rate > 0.0
+        )
+
     def is_multimodal_pruning_enabled(self):
         return self.get_video_pruning_spec() is not None or (
             self.image_pruning_rate is not None and self.image_pruning_rate > 0.0

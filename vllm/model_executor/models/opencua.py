@@ -240,6 +240,10 @@ class OpenCUAForConditionalGeneration(Qwen2_5_VLForConditionalGeneration):
         self.is_multimodal_pruning_enabled = (
             multimodal_config.is_multimodal_pruning_enabled()
         )
+        self.is_video_pruning_enabled = (
+            multimodal_config.get_video_pruning_spec() is not None
+        )
+        self.image_pruning_rate = multimodal_config.image_pruning_rate
 
         with self._mark_tower_model(vllm_config, "image"):
             self.visual = OpenCUAVisionTransformer(
