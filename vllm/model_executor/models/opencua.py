@@ -177,6 +177,14 @@ class OpenCUAMultiModalProcessor(BaseMultiModalProcessor[OpenCUAProcessingInfo])
             assert isinstance(grid_thw, torch.Tensor)
 
             num_tokens = int(grid_thw.prod()) // merge_length
+
+            # Attention-score image pruning: shrink the placeholder to match
+            # the pruned embeddings (max(1, int(N * (1 - rate))), same as
+            # prune_visual_tokens_dominant_only).
+            image_pruning_rate = self.info.ctx.get_mm_config().image_pruning_rate
+            if image_pruning_rate is not None and image_pruning_rate > 0.0:
+                num_tokens = max(1, int(num_tokens * (1.0 - image_pruning_rate)))
+
             return [image_token_id] * num_tokens
 
         return [

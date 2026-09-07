@@ -2469,7 +2469,7 @@ class Qwen3VLForConditionalGeneration(
             num_frames = len(timestamps)
 
             t, h, w = size
-            if self.is_multimodal_pruning_enabled:
+            if self.is_video_pruning_enabled:
                 # Compute the retention mask for each video (EVS or VidCom2).
                 if self.video_pruning_method == "vidcom2":
                     mask_fn = vidcom2_compute_retention_mask
@@ -2493,9 +2493,13 @@ class Qwen3VLForConditionalGeneration(
                         retention_mask_thw.sum(dim=(1, 2)).long().tolist()
                     )
             else:
+                # No video pruning (may still be reached when only image
+                # pruning is enabled): keep all tokens, positions only.
                 feature_size = emb.shape[0] // num_frames
                 num_tokens_per_frame = [feature_size] * num_frames
-                retention_mask = None
+                retention_mask = torch.ones(
+                    emb.shape[0], dtype=torch.bool, device=emb.device
+                )
 
             emb = self._create_final_video_embeddings(
                 video_embeddings=emb,
@@ -2595,6 +2599,13 @@ class Qwen3VLForConditionalGeneration(
             to_concat.append(expanded_positions)
 
         final_video_embeddings = torch.cat(to_concat, dim=-1)
+
+        # When video pruning is disabled but image pruning is enabled, the
+        # processor marks only video_token positions as embeddings
+        # (select_token_id mode), so the encoder output must be a pure
+        # sequence of video embeddings (no indicator-text rows).
+        if not self.is_video_pruning_enabled:
+            final_video_embeddings = final_video_embeddings[is_video_embed]
 
         return final_video_embeddings
 
@@ -2979,7 +2990,12 @@ class Qwen3VLForConditionalGeneration(
                 multimodal_embeddings.extend(embeds_split)
             if modality == "video":
                 video_embeddings = self._process_video_input(multimodal_input)
-                if self.is_video_pruning_enabled:
+                # NOTE: when any pruning is enabled (image or video),
+                # recompute_mrope_positions() strips the trailing position
+                # channels from *all* media embeddings, so video embeddings
+                # must carry positions too even when only image pruning is on
+                # (in that case EVS keeps all tokens).
+                if self.is_multimodal_pruning_enabled:
                     video_embeddings = self._postprocess_video_embeds_evs(
                         video_embeddings, multimodal_input
                     )

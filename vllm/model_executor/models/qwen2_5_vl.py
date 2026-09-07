@@ -1270,6 +1270,18 @@ class Qwen2_5_VLMultiModalProcessor(Qwen2VLMultiModalProcessor):
 
             num_tokens = int(grid_thw.prod()) // merge_length
 
+            # Attention-score image pruning: shrink the placeholder so the
+            # number of image_pad tokens matches the pruned embeddings
+            # (max(1, int(N * (1 - rate))), same as
+            # prune_visual_tokens_dominant_only).
+            image_pruning_rate = self.info.ctx.get_mm_config().image_pruning_rate
+            if (
+                modality == "image"
+                and image_pruning_rate is not None
+                and image_pruning_rate > 0.0
+            ):
+                num_tokens = max(1, int(num_tokens * (1.0 - image_pruning_rate)))
+
             # EVS-specific code
             video_pruning_rate = self.info.ctx.get_mm_config().video_pruning_rate
             if (
@@ -1340,7 +1352,7 @@ class Qwen2_5_VLForConditionalGeneration(
 
     def iter_mm_grid_thw(
         self, mm_features: list[MultiModalFeatureSpec]
-    ) -> Iterator[tuple[int, int, int, int, float]]:
+    ) -> Iterator[tuple[int, int, int, int, float, int]]:
         """
         Iterate over multimodal features and yield grid information.
 
@@ -1348,16 +1360,27 @@ class Qwen2_5_VLForConditionalGeneration(
             mm_features: List of multimodal feature specifications
 
         Yields:
-            Tuple of (offset, grid_t, grid_h, grid_w, t_factor) for each frame/image
+            Tuple of (offset, grid_t, grid_h, grid_w, t_factor,
+            num_placeholders) for each frame/image, where num_placeholders
+            is the actual number of placeholder tokens in the prompt (may
+            be smaller than the full grid when pruning is enabled).
         """
         spatial_merge_size = self.config.vision_config.spatial_merge_size
         tokens_per_second = getattr(self.config.vision_config, "tokens_per_second", 1.0)
         for mm_feature in sorted(mm_features, key=lambda f: f.mm_position.offset):
             offset = mm_feature.mm_position.offset
+            num_placeholders = mm_feature.mm_position.length
             if mm_feature.modality == "image":
                 t, h, w = mm_feature.data["image_grid_thw"].data.tolist()
                 assert t == 1, f"Image must have 1 frame, got {t}"
-                yield offset, 1, h // spatial_merge_size, w // spatial_merge_size, 1.0
+                yield (
+                    offset,
+                    1,
+                    h // spatial_merge_size,
+                    w // spatial_merge_size,
+                    1.0,
+                    num_placeholders,
+                )
             elif mm_feature.modality == "video":
                 t, h, w = mm_feature.data["video_grid_thw"].data.tolist()
                 second_per_grid_ts = 1.0
@@ -1372,6 +1395,7 @@ class Qwen2_5_VLForConditionalGeneration(
                     h // spatial_merge_size,
                     w // spatial_merge_size,
                     t_factor,
+                    num_placeholders,
                 )
             else:
                 raise ValueError(f"Unsupported modality: {mm_feature.modality}")
@@ -1390,6 +1414,7 @@ class Qwen2_5_VLForConditionalGeneration(
             llm_grid_h,
             llm_grid_w,
             t_factor,
+            num_placeholders,
         ) in self.iter_mm_grid_thw(mm_features):
             text_len = offset - st
             st_idx = llm_pos_ids_list[-1].max() + 1 if len(llm_pos_ids_list) > 0 else 0
@@ -1400,8 +1425,15 @@ class Qwen2_5_VLForConditionalGeneration(
             grid_indices = np.indices((llm_grid_t, llm_grid_h, llm_grid_w))
             if t_factor != 1.0:
                 grid_indices[0] = (grid_indices[0] * t_factor).astype(np.int64)
-            llm_pos_ids_list.append(grid_indices.reshape(3, -1) + text_len + st_idx)
-            st = offset + llm_grid_t * llm_grid_h * llm_grid_w
+            grid_flat = grid_indices.reshape(3, -1)
+            # Pruning (EVS for video, attention score for image) reduces the
+            # number of placeholder tokens below the full grid size. Emit
+            # truncated placeholder positions; the exact positions are
+            # recovered later by recompute_mrope_positions().
+            if grid_flat.shape[1] > num_placeholders:
+                grid_flat = grid_flat[:, :num_placeholders]
+            llm_pos_ids_list.append(grid_flat + text_len + st_idx)
+            st = offset + num_placeholders
 
         if st < len(input_tokens):
             st_idx = llm_pos_ids_list[-1].max() + 1 if len(llm_pos_ids_list) > 0 else 0
@@ -1675,12 +1707,20 @@ class Qwen2_5_VLForConditionalGeneration(
         # https://github.com/huggingface/transformers/blob/41980ce93e775f6c88500c51c8db7946fc6a2add/src/transformers/models/qwen2_5_vl/modular_qwen2_5_vl.py#L491 # noqa
         second_per_grid_ts = video_input.get("second_per_grid_ts")
         if second_per_grid_ts is None:
-            raise ValueError(
-                "second_per_grid_ts is required when video_pruning_rate > 0 "
-                "is enabled for video inputs, including the video_embeds path."
-            )
+            if self.is_video_pruning_enabled:
+                raise ValueError(
+                    "second_per_grid_ts is required when video_pruning_rate > 0 "
+                    "is enabled for video inputs, including the video_embeds path."
+                )
+            # Positions-only mode (image pruning enabled): fall back to
+            # 1.0 sec per grid, matching get_mrope_input_positions().
+            second_per_grid_ts = torch.ones(len(grid_thw_list))
         second_per_grid_ts = second_per_grid_ts.long()
         tokens_per_second = self.config.vision_config.tokens_per_second
+
+        # When only image pruning is enabled, keep all video tokens (q=0)
+        # and append positions only.
+        q = self.video_pruning_rate if self.is_video_pruning_enabled else 0.0
 
         video_embeds_out = []
         for emb, size, video_second_per_grid_t in zip(
@@ -1691,7 +1731,7 @@ class Qwen2_5_VLForConditionalGeneration(
                 emb,
                 size,
                 spatial_merge_size=self.visual.spatial_merge_size,
-                q=self.video_pruning_rate,
+                q=q,
             )
             positions = compute_mrope_for_media(
                 size,
@@ -1821,7 +1861,12 @@ class Qwen2_5_VLForConditionalGeneration(
                 multimodal_embeddings += tuple(embeds_split)
             if modality == "video":
                 video_embeddings = self._process_video_input(multimodal_input)
-                if self.is_video_pruning_enabled:
+                # NOTE: when any pruning is enabled (image or video),
+                # recompute_mrope_positions() strips the trailing position
+                # channels from *all* media embeddings, so video embeddings
+                # must carry positions too even when only image pruning is on
+                # (in that case EVS keeps all tokens, q=0).
+                if self.is_multimodal_pruning_enabled:
                     video_embeddings = self._postprocess_video_embeds_evs(
                         video_embeddings, multimodal_input
                     )

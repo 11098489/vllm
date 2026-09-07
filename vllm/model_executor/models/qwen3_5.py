@@ -482,6 +482,10 @@ class Qwen3_5ForConditionalGeneration(Qwen3VLForConditionalGeneration, IsHybrid)
         self.is_video_pruning_enabled = (
             multimodal_config.get_video_pruning_spec() is not None
         )
+        pruning_spec = multimodal_config.get_video_pruning_spec()
+        self.video_pruning_method = (
+            pruning_spec[0] if pruning_spec is not None else None
+        )
         self.image_pruning_rate = multimodal_config.image_pruning_rate
         self.video_pruning_rate = self.multimodal_config.video_pruning_rate
         self._tokenizer = cached_tokenizer_from_config(vllm_config.model_config)
@@ -705,6 +709,10 @@ class Qwen3_5MoeForConditionalGeneration(
         )
         self.is_video_pruning_enabled = (
             multimodal_config.get_video_pruning_spec() is not None
+        )
+        pruning_spec = multimodal_config.get_video_pruning_spec()
+        self.video_pruning_method = (
+            pruning_spec[0] if pruning_spec is not None else None
         )
         self.image_pruning_rate = multimodal_config.image_pruning_rate
         self.video_pruning_rate = self.multimodal_config.video_pruning_rate

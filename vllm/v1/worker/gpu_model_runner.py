@@ -5526,8 +5526,7 @@ class GPUModelRunner(
             and mm_config.is_multimodal_pruning_enabled()
         )
         self.is_video_pruning_enabled = (
-            mm_config is not None
-            and mm_config.get_video_pruning_spec() is not None
+            mm_config is not None and mm_config.get_video_pruning_spec() is not None
         )
         self.requires_sequential_video_encoding = hasattr(
             self.get_model(), "requires_sequential_video_encoding"

@@ -331,8 +331,16 @@ def recompute_mrope_positions(
         # For Qwen3 VL, mm_pos includes timestamp tokens before vision_start
         # when starting a new media. Adjust global_mm_start to point to where
         # the sequence actually begins (before timestamp tokens).
+        # Pure video-embedding blocks (e.g. select_token_id mode where only
+        # video tokens carry embeddings) have no timestamp rows, so the
+        # adjustment must be skipped to avoid an off-by-one shift.
         adjusted_for_timestamps = False
-        if mm_pos.shape[0] == 5 and mm_embeddings_seen == 0 and has_video_tokens:
+        if (
+            mm_pos.shape[0] == 5
+            and mm_embeddings_seen == 0
+            and has_video_tokens
+            and num_timestamp_tokens > 0
+        ):
             # NOTE: -1 is because there is a vision start token right after
             # timestamp tokens before any video embeddings appear.
 
