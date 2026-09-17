@@ -67,6 +67,7 @@ class MultiModalDummyOptionsBuiltins(TypedDict, total=False):
 MMEncoderTPMode = Literal["weights", "data"]
 MMCacheType = Literal["shm", "lru"]
 VideoPruningMethod = Literal["evs", "vidcom2"]
+VideoIntraPruningMode = Literal["shared", "per_frame"]
 MMTensorIPC = Literal["direct_rpc", "torch_shm"]
 MMHasherAlgorithm = Literal["blake3", "sha256", "sha512"]
 MMProcessorDevice: TypeAlias = str
@@ -231,6 +232,30 @@ class MultiModalConfig:
     - "evs": Efficient Video Sampling.
     - "vidcom2": Video Compression Commander.
     """
+    video_intra_pruning_rate: float | None = Field(default=None, ge=0.0, lt=1.0)
+    """Fraction of video tokens to prune *within each frame*, based on ViT
+    attention scores (VisionZip-style). Value sits in range [0, 1), where 0.6
+    means prune 60% of the tokens of every frame. None or 0.0 means no
+    intra-frame pruning.
+
+    This runs before `video_pruning_rate`, so the two compose: intra-frame
+    pruning first drops spatially unimportant tokens, then the inter-frame
+    algorithm (EVS / VidCom2) drops temporally redundant ones. The retained
+    token count is `count_fn(tokens_per_frame=k, num_frames=T,
+    q=video_pruning_rate)` where `k = max(1, int(tokens_per_frame * (1 -
+    video_intra_pruning_rate)))`.
+    """
+    video_intra_pruning_mode: VideoIntraPruningMode = "shared"
+    """How intra-frame pruning picks which tokens to keep, when
+    `video_intra_pruning_rate` > 0:
+    - "shared": aggregate attention scores over the time axis and keep the
+      same spatial positions in every frame. The surviving tokens still form
+      a regular `(T, k)` grid, so both EVS and VidCom2 can be chained after.
+    - "per_frame": each frame independently keeps its own top-k tokens. This
+      matches VisionZip more closely, but destroys the frame-to-frame spatial
+      correspondence that EVS relies on, so it can only be combined with
+      `video_pruning_method="vidcom2"`.
+    """
     image_pruning_rate: float | None = Field(default=None, ge=0.0, lt=1.0)
     """Sets pruning rate for image token pruning based on attention scores.
     Value sits in range [0, 1), where 0.6 means prune 60% of image tokens.
@@ -240,7 +265,8 @@ class MultiModalConfig:
     """Enable extraction of attention scores from ViT (Vision Transformer)
     layers. When enabled, the attention scores from the specified layer will
     be returned along with the model output. This is useful for visual token
-    compression schemes. Automatically enabled when image_pruning_rate > 0.
+    compression schemes. Automatically enabled when image_pruning_rate > 0 or
+    video_intra_pruning_rate > 0.
     """
     vit_attention_score_layer_index: int = -2
     """Layer index from which to extract attention scores. Negative indices
@@ -278,11 +304,13 @@ class MultiModalConfig:
     Set to `0` (default) to disable frontend GPU multimodal memory gating."""
 
     def __post_init__(self):
-        if (
-            self.image_pruning_rate is not None
-            and self.image_pruning_rate > 0.0
-            and not self.extract_vit_attention_score
-        ):
+        needs_vit_scores = (
+            self.image_pruning_rate is not None and self.image_pruning_rate > 0.0
+        ) or (
+            self.video_intra_pruning_rate is not None
+            and self.video_intra_pruning_rate > 0.0
+        )
+        if needs_vit_scores and not self.extract_vit_attention_score:
             self.extract_vit_attention_score = True
 
     @field_validator("limit_per_prompt", mode="before")
@@ -369,6 +397,25 @@ class MultiModalConfig:
                 raise FileNotFoundError(
                     f"Parent directory for FP8 scale save path not found: {save_parent}"
                 )
+
+        # "per_frame" intra-frame pruning makes each frame keep a different
+        # set of spatial positions. EVS compares every token against the
+        # token at the *same* spatial position in the previous frame, so that
+        # comparison would silently become meaningless. VidCom2 only scores
+        # within a frame and is unaffected.
+        if (
+            self.is_video_intra_pruning_enabled()
+            and self.video_intra_pruning_mode == "per_frame"
+            and self.get_video_pruning_spec() is not None
+            and self.video_pruning_method == "evs"
+        ):
+            raise ValueError(
+                "'video_intra_pruning_mode=per_frame' cannot be combined with "
+                "'video_pruning_method=evs': per-frame intra-frame pruning "
+                "breaks the frame-to-frame spatial correspondence that EVS "
+                "requires. Use 'video_intra_pruning_mode=shared', or switch "
+                "to 'video_pruning_method=vidcom2'."
+            )
         return self
 
     @staticmethod
@@ -557,8 +604,10 @@ class MultiModalConfig:
         return self.image_pruning_rate is not None and self.image_pruning_rate > 0.0
 
     def is_multimodal_pruning_enabled(self):
-        return self.get_video_pruning_spec() is not None or (
-            self.image_pruning_rate is not None and self.image_pruning_rate > 0.0
+        return (
+            self.get_video_pruning_spec() is not None
+            or self.is_video_intra_pruning_enabled()
+            or (self.image_pruning_rate is not None and self.image_pruning_rate > 0.0)
         )
 
     def get_video_pruning_spec(self) -> tuple[VideoPruningMethod, float] | None:
@@ -566,4 +615,23 @@ class MultiModalConfig:
         `rate` is the fraction of video tokens to prune."""
         if self.video_pruning_rate is not None and self.video_pruning_rate > 0:
             return (self.video_pruning_method, float(self.video_pruning_rate))
+        return None
+
+    def is_video_intra_pruning_enabled(self) -> bool:
+        """Return True when attention-based intra-frame video pruning is on."""
+        return (
+            self.video_intra_pruning_rate is not None
+            and self.video_intra_pruning_rate > 0.0
+        )
+
+    def get_video_intra_pruning_spec(
+        self,
+    ) -> tuple[VideoIntraPruningMode, float] | None:
+        """Return `(mode, rate)` when intra-frame video pruning is enabled,
+        else None. `rate` is the fraction of each frame's tokens to prune."""
+        if self.is_video_intra_pruning_enabled():
+            return (
+                self.video_intra_pruning_mode,
+                float(self.video_intra_pruning_rate),
+            )
         return None

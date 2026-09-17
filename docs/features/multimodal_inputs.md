@@ -375,6 +375,42 @@ vllm serve Qwen/Qwen3-VL-8B-Instruct \
     are rejected at startup. Enabling video pruning also disables encoder CUDA
     graphs, since the retained token count becomes data-dependent.
 
+##### Intra-frame (VisionZip) pruning
+
+Both algorithms above are *inter-frame*: they remove temporally redundant
+tokens. `--video-intra-pruning-rate <q>` additionally removes the spatially
+least important tokens *inside every frame*, using the same ViT attention
+scores as [vision token pruning](vision_token_pruning.md) for images. It runs
+first, so each frame shrinks from `tokens_per_frame` to
+`max(1, int(tokens_per_frame * (1 - q)))` tokens, and the inter-frame stage
+then works on that smaller input. The two can be used together or on their own:
+
+```bash
+# Intra-frame only: every frame keeps ~50% of its tokens.
+vllm serve Qwen/Qwen3-VL-8B-Instruct --video-intra-pruning-rate 0.5
+
+# Cascade: ~50% per frame, then EVS drops 50% of what is left.
+vllm serve Qwen/Qwen3-VL-8B-Instruct \
+    --video-intra-pruning-rate 0.5 --video-pruning-rate 0.5
+```
+
+`--video-intra-pruning-mode` controls how the surviving positions are chosen:
+
+- **`shared`** (default): scores are averaged over time and the *same* spatial
+  positions are kept in every frame, so the survivors still form a regular
+  grid. Required by `evs`, which compares each token against the token at the
+  same spatial position in the previous frame.
+- **`per_frame`**: each frame keeps its own top-`k`, closer to the original
+  VisionZip formulation. This destroys the frame-to-frame spatial
+  correspondence, so it can only be combined with `vidcom2` (or with no
+  inter-frame stage at all); pairing it with `evs` is rejected at startup.
+
+!!! note
+    Intra-frame video pruning is currently implemented for the Qwen3-VL family
+    only, and requires the vision encoder to run (it is incompatible with
+    pre-computed `video_embeds` inputs). Other models raise an error at startup
+    rather than silently ignoring the flag.
+
 ### Audio Inputs
 
 You can pass a tuple `(array, sampling_rate)` to the `'audio'` field of the multi-modal dictionary.

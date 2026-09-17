@@ -476,18 +476,11 @@ class Qwen3_5ForConditionalGeneration(Qwen3VLForConditionalGeneration, IsHybrid)
         self.model_config = vllm_config.model_config
         self.multimodal_config = multimodal_config
         self.use_data_parallel = multimodal_config.mm_encoder_tp_mode == "data"
-        self.is_multimodal_pruning_enabled = (
-            multimodal_config.is_multimodal_pruning_enabled()
-        )
-        self.is_video_pruning_enabled = (
-            multimodal_config.get_video_pruning_spec() is not None
-        )
-        pruning_spec = multimodal_config.get_video_pruning_spec()
-        self.video_pruning_method = (
-            pruning_spec[0] if pruning_spec is not None else None
-        )
+        # Reuse the Qwen3-VL initializer so every pruning flag (image,
+        # inter-frame video, intra-frame video) stays in sync with the base
+        # class instead of being re-derived here.
+        self._init_video_pruning(multimodal_config)
         self.image_pruning_rate = multimodal_config.image_pruning_rate
-        self.video_pruning_rate = self.multimodal_config.video_pruning_rate
         self._tokenizer = cached_tokenizer_from_config(vllm_config.model_config)
 
         # attributes needed by EVS-related functions inherited from Qwen3-VL
@@ -704,18 +697,11 @@ class Qwen3_5MoeForConditionalGeneration(
         self.model_config = vllm_config.model_config
         self.multimodal_config = multimodal_config
         self.use_data_parallel = multimodal_config.mm_encoder_tp_mode == "data"
-        self.is_multimodal_pruning_enabled = (
-            multimodal_config.is_multimodal_pruning_enabled()
-        )
-        self.is_video_pruning_enabled = (
-            multimodal_config.get_video_pruning_spec() is not None
-        )
-        pruning_spec = multimodal_config.get_video_pruning_spec()
-        self.video_pruning_method = (
-            pruning_spec[0] if pruning_spec is not None else None
-        )
+        # Reuse the Qwen3-VL initializer so every pruning flag (image,
+        # inter-frame video, intra-frame video) stays in sync with the base
+        # class instead of being re-derived here.
+        self._init_video_pruning(multimodal_config)
         self.image_pruning_rate = multimodal_config.image_pruning_rate
-        self.video_pruning_rate = self.multimodal_config.video_pruning_rate
         self._tokenizer = cached_tokenizer_from_config(vllm_config.model_config)
 
         # attributes needed by EVS-related functions inherited from Qwen3-VL

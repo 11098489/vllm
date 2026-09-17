@@ -65,9 +65,10 @@ On a multi‑image benchmark (Qwen3‑VL‑32B‑Instruct, 30 images / sample,
 
 ## Limitations and notes
 
-- This feature currently targets **image tokens** only. Video token pruning
-  (e.g. EVS) is handled by a separate path; in Qwen3‑VL these mechanisms can
-  coexist.
+- This feature targets **image tokens**. The same attention scores also drive
+  *intra-frame* video pruning (`--video-intra-pruning-rate`), which composes
+  with the inter-frame video algorithms (EVS / VidCom2); see
+  [Video Token Pruning](multimodal_inputs.md#video-token-pruning).
 - Very aggressive pruning rates (e.g. ≥0.5 on hard multi‑image tasks or OCR)
   can noticeably degrade structured metrics (edit distance, alignment).
 - The feature relies on the FlashAttention backend; non‑Flash backends

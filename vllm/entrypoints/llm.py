@@ -301,6 +301,15 @@ class LLM(BeamSearchOfflineMixin, PoolingOfflineMixin, OfflineInferenceMixin):
             if isinstance(multimodal_config, MultiModalConfig):
                 pruning_fields = {
                     "video_pruning_rate": multimodal_config.video_pruning_rate,
+                    # Forwarded as well, otherwise a per_frame intra config would
+                    # fall back to the default "evs" method and get rejected.
+                    "video_pruning_method": multimodal_config.video_pruning_method,
+                    "video_intra_pruning_rate": (
+                        multimodal_config.video_intra_pruning_rate
+                    ),
+                    "video_intra_pruning_mode": (
+                        multimodal_config.video_intra_pruning_mode
+                    ),
                     "image_pruning_rate": multimodal_config.image_pruning_rate,
                     "extract_vit_attention_score": (
                         multimodal_config.extract_vit_attention_score

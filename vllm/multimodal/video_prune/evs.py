@@ -40,32 +40,42 @@ def compute_retention_mask(
     video_size_thw: torch.LongTensor | tuple[int, int, int],
     spatial_merge_size: int,
     q: float,
+    tokens_per_frame: int | None = None,
 ) -> torch.Tensor:
     """
     Computes the retention mask for input video embeddings.
 
     Args:
         video_embeds (`torch.Tensor`): The input video embeddings
-            of shape `(T * H * W // spatial_merge_size ^ 2, hidden_size)`
+            of shape `(T * tokens_per_frame, hidden_size)`
         video_size_thw (`torch.LongTensor` of shape `(3)`):
             The temporal, height and width of video.
         spatial_merge_size: Size reduction for rows & cols dimensions.
         q: (`float`): Pruning rate factor [0,1)
+        tokens_per_frame: Tokens per frame actually present in
+            `video_embeds`. Defaults to the full post-merger grid
+            `H // spatial_merge_size * W // spatial_merge_size`; pass an
+            explicit value when an earlier stage (intra-frame pruning) already
+            reduced each frame to a smaller, but still uniform, token count.
 
     Returns:
         `torch.Tensor`: The retention mask for the video embeddings of
-            `(T * H * W // spatial_merge_size ^ 2)` shape.
+            `(T * tokens_per_frame)` shape.
     """
     T, H, W = map(int, video_size_thw)
 
-    # Use reshape instead of einops to avoid graph breaks
+    if tokens_per_frame is None:
+        tokens_per_frame = (H // spatial_merge_size) * (W // spatial_merge_size)
+
+    # Use reshape instead of einops to avoid graph breaks.
+    # Rows and cols are collapsed into one axis: EVS only ever compares a
+    # token against the token at the same flat offset in the previous frame,
+    # so the 2D spatial layout is never needed.
     video_embeds = video_embeds.reshape(
         T,
-        H // spatial_merge_size,
-        W // spatial_merge_size,
+        tokens_per_frame,
         video_embeds.size(-1),
     )
-    tokens_per_frame = (H // spatial_merge_size) * (W // spatial_merge_size)
     # Core EVS
     similarity = torch.nn.functional.cosine_similarity(
         video_embeds[1:, ...], video_embeds[:-1, ...], dim=-1
@@ -74,7 +84,7 @@ def compute_retention_mask(
 
     # Always ensure we include all tokens from the first frame
     dissimilarity = torch.cat(
-        [255 * torch.ones_like(video_embeds[:1, :, :, 0]), dissimilarity], dim=0
+        [255 * torch.ones_like(video_embeds[:1, :, 0]), dissimilarity], dim=0
     )
 
     dissimilarity_flat = dissimilarity.view(-1)

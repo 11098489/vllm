@@ -5525,8 +5525,12 @@ class GPUModelRunner(
             and mm_config is not None
             and mm_config.is_multimodal_pruning_enabled()
         )
-        self.is_video_pruning_enabled = (
-            mm_config is not None and mm_config.get_video_pruning_spec() is not None
+        # Intra-frame pruning shrinks the placeholder count the same way the
+        # inter-frame stages do, so it needs the sequential-encoding hack below
+        # for the same reason: the scheduler budgets on the pruned count.
+        self.is_video_pruning_enabled = mm_config is not None and (
+            mm_config.get_video_pruning_spec() is not None
+            or mm_config.is_video_intra_pruning_enabled()
         )
         self.requires_sequential_video_encoding = hasattr(
             self.get_model(), "requires_sequential_video_encoding"

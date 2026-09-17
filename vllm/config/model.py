@@ -393,6 +393,8 @@ class ModelConfig:
     skip_mm_profiling: InitVar[bool | None] = None
     video_pruning_rate: InitVar[float | None] = None
     video_pruning_method: InitVar[str | None] = None
+    video_intra_pruning_rate: InitVar[float | None] = None
+    video_intra_pruning_mode: InitVar[str | None] = None
     image_pruning_rate: InitVar[float | None] = None
     extract_vit_attention_score: InitVar[bool | None] = None
     vit_attention_score_layer_index: InitVar[int | None] = None
@@ -528,6 +530,8 @@ class ModelConfig:
         skip_mm_profiling: bool | None,
         video_pruning_rate: float | None,
         video_pruning_method: str | None,
+        video_intra_pruning_rate: float | None,
+        video_intra_pruning_mode: str | None,
         image_pruning_rate: float | None,
         extract_vit_attention_score: bool | None,
         vit_attention_score_layer_index: int | None,
@@ -794,6 +798,8 @@ class ModelConfig:
                 skip_mm_profiling=skip_mm_profiling,
                 video_pruning_rate=video_pruning_rate,
                 video_pruning_method=video_pruning_method,
+                video_intra_pruning_rate=video_intra_pruning_rate,
+                video_intra_pruning_mode=video_intra_pruning_mode,
                 image_pruning_rate=image_pruning_rate,
                 extract_vit_attention_score=extract_vit_attention_score,
                 vit_attention_score_layer_index=vit_attention_score_layer_index,

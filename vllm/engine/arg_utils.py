@@ -598,6 +598,8 @@ class EngineArgs:
     skip_mm_profiling: bool = MultiModalConfig.skip_mm_profiling
     video_pruning_rate: float | None = MultiModalConfig.video_pruning_rate
     video_pruning_method: str = MultiModalConfig.video_pruning_method
+    video_intra_pruning_rate: float | None = MultiModalConfig.video_intra_pruning_rate
+    video_intra_pruning_mode: str = MultiModalConfig.video_intra_pruning_mode
     image_pruning_rate: float | None = MultiModalConfig.image_pruning_rate
     extract_vit_attention_score: bool = MultiModalConfig.extract_vit_attention_score
     vit_attention_score_layer_index: int = (
@@ -1367,6 +1369,14 @@ class EngineArgs:
             **multimodal_kwargs["video_pruning_method"],
         )
         multimodal_group.add_argument(
+            "--video-intra-pruning-rate",
+            **multimodal_kwargs["video_intra_pruning_rate"],
+        )
+        multimodal_group.add_argument(
+            "--video-intra-pruning-mode",
+            **multimodal_kwargs["video_intra_pruning_mode"],
+        )
+        multimodal_group.add_argument(
             "--image-pruning-rate", **multimodal_kwargs["image_pruning_rate"]
         )
         multimodal_group.add_argument(
@@ -1802,6 +1812,8 @@ class EngineArgs:
             logits_processors=self.logits_processors,
             video_pruning_rate=self.video_pruning_rate,
             video_pruning_method=self.video_pruning_method,
+            video_intra_pruning_rate=self.video_intra_pruning_rate,
+            video_intra_pruning_mode=self.video_intra_pruning_mode,
             image_pruning_rate=self.image_pruning_rate,
             extract_vit_attention_score=self.extract_vit_attention_score,
             vit_attention_score_layer_index=self.vit_attention_score_layer_index,

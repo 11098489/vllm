@@ -251,6 +251,14 @@ class OpenCUAForConditionalGeneration(Qwen2_5_VLForConditionalGeneration):
         self.is_video_pruning_enabled = (
             multimodal_config.get_video_pruning_spec() is not None
         )
+        # Fail loudly rather than silently ignoring the flag: intra-frame
+        # video pruning is only wired up for the Qwen3-VL family so far.
+        if multimodal_config.is_video_intra_pruning_enabled():
+            raise NotImplementedError(
+                "'video_intra_pruning_rate' is not supported by "
+                f"{type(self).__name__}. Intra-frame video token pruning is "
+                "currently implemented for the Qwen3-VL family only."
+            )
         self.image_pruning_rate = multimodal_config.image_pruning_rate
 
         with self._mark_tower_model(vllm_config, "image"):

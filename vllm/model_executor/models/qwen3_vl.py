@@ -57,6 +57,7 @@ from vllm.config.multimodal import (
     BaseDummyOptions,
     MultiModalConfig,
     VideoDummyOptions,
+    VideoIntraPruningMode,
     VideoPruningMethod,
 )
 from vllm.distributed import get_pp_group, parallel_state
@@ -102,6 +103,11 @@ from vllm.multimodal.video_prune.evs import (
     compute_retained_tokens_count,
     compute_retention_mask,
     recompute_mrope_positions,
+)
+from vllm.multimodal.video_prune.intra_frame import (
+    compose_retention_masks,
+    compute_intra_retained_tokens_per_frame,
+    compute_intra_retention_mask,
 )
 from vllm.multimodal.video_prune.vidcom2 import (
     compute_retained_tokens_count as vidcom2_compute_retained_tokens_count,
@@ -930,6 +936,20 @@ class Qwen3_VisionTransformer(nn.Module):
         if attention_score is not None:
             score = attention_score.view(-1, self.spatial_merge_unit).mean(dim=1)
             return hidden_states, score
+        if self.extract_vit_attention_score:
+            # Fail loudly instead of letting callers fall back to a score of
+            # zeros: `run_dp_sharded_mrope_vision_model` pads a missing aux
+            # tensor with zeros before all-gathering it, so the data-parallel
+            # path can never tell "no score" apart from "score is zero" and
+            # would silently prune arbitrary tokens.
+            raise RuntimeError(
+                "ViT attention score extraction is enabled (required by "
+                "image_pruning_rate / video_intra_pruning_rate) but the "
+                f"multi-modal encoder attention backend {self.attn_backend} "
+                "did not produce one. Score extraction is only implemented "
+                "for FlashAttention backends; select one with "
+                "--mm-encoder-attn-backend, or disable pruning."
+            )
         return hidden_states
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
@@ -1349,7 +1369,9 @@ class Qwen3VLMultiModalProcessor(BaseMultiModalProcessor[Qwen3VLProcessingInfo])
             hf_config = self.info.get_hf_config()
             tokenizer = self.info.get_tokenizer()
             merge_size = hf_config.vision_config.spatial_merge_size
-            pruning_spec = self.info.ctx.get_mm_config().get_video_pruning_spec()
+            mm_config = self.info.ctx.get_mm_config()
+            intra_pruning_rate = mm_config.video_intra_pruning_rate
+            pruning_spec = mm_config.get_video_pruning_spec()
             vision_start_token_id = hf_config.vision_start_token_id
             vision_end_token_id = hf_config.vision_end_token_id
             video_token_id = hf_config.video_token_id
@@ -1432,7 +1454,14 @@ class Qwen3VLMultiModalProcessor(BaseMultiModalProcessor[Qwen3VLProcessingInfo])
                     merge_size**2
                 )
 
-                # Apply video pruning (EVS or VidCom2) if enabled.
+                # Stage 1: intra-frame (VisionZip) pruning shrinks every
+                # frame to a smaller but still uniform token count, which
+                # then becomes the input size of the inter-frame stage.
+                tokens_per_frame_base = compute_intra_retained_tokens_per_frame(
+                    tokens_per_frame_base, intra_pruning_rate
+                )
+
+                # Stage 2: apply video pruning (EVS or VidCom2) if enabled.
                 if pruning_spec is not None:
                     method, prune_q = pruning_spec
                     count_fn = (
@@ -1567,7 +1596,16 @@ class Qwen3VLMultiModalProcessor(BaseMultiModalProcessor[Qwen3VLProcessingInfo])
             num_frames = int(grid_thw[0])
             tokens_per_frame_base = int(grid_thw[1:].prod()) // merge_length
 
-            pruning_spec = self.info.ctx.get_mm_config().get_video_pruning_spec()
+            # Stage 1: intra-frame (VisionZip) pruning. Its retained count is
+            # deterministic in tokens_per_frame, so placeholders can be sized
+            # here without running the ViT.
+            mm_config = self.info.ctx.get_mm_config()
+            tokens_per_frame_base = compute_intra_retained_tokens_per_frame(
+                tokens_per_frame_base, mm_config.video_intra_pruning_rate
+            )
+
+            # Stage 2: inter-frame pruning over the stage-1 output.
+            pruning_spec = mm_config.get_video_pruning_spec()
             if pruning_spec is not None:
                 method, prune_q = pruning_spec
                 count_fn = (
@@ -1837,10 +1875,17 @@ class Qwen3VLForConditionalGeneration(
             self.video_pruning_rate = multimodal_config.video_pruning_rate
         else:
             self.video_pruning_method, self.video_pruning_rate = pruning_spec
+        intra_spec = multimodal_config.get_video_intra_pruning_spec()
+        if intra_spec is None:
+            self.video_intra_pruning_mode: VideoIntraPruningMode | None = None
+            self.video_intra_pruning_rate = multimodal_config.video_intra_pruning_rate
+        else:
+            self.video_intra_pruning_mode, self.video_intra_pruning_rate = intra_spec
         self.is_multimodal_pruning_enabled = (
             multimodal_config.is_multimodal_pruning_enabled()
         )
         self.is_video_pruning_enabled = pruning_spec is not None
+        self.is_video_intra_pruning_enabled = intra_spec is not None
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "model"):
         super().__init__()
@@ -2309,6 +2354,8 @@ class Qwen3VLForConditionalGeneration(
                     and self.image_pruning_rate > 0.0
                 )
                 if need_attention_score:
+                    # The vision tower now raises when it cannot produce a
+                    # score, so `scores` is guaranteed to be populated here.
                     embeds, scores = run_dp_sharded_mrope_vision_model(
                         self.visual,
                         pixel_values,
@@ -2316,8 +2363,6 @@ class Qwen3VLForConditionalGeneration(
                         rope_type="rope_3d",
                         return_aux=True,
                     )
-                    if scores is None:
-                        return embeds, None
                     return embeds, scores
                 embeds = run_dp_sharded_mrope_vision_model(
                     self.visual,
@@ -2343,11 +2388,22 @@ class Qwen3VLForConditionalGeneration(
 
     def _process_video_input(
         self, video_input: Qwen2_5_VLVideoInputs
-    ) -> tuple[torch.Tensor, ...]:
+    ) -> tuple[tuple[torch.Tensor, ...], tuple[torch.Tensor, ...] | None]:
         grid_thw = video_input["video_grid_thw"]
         assert grid_thw.ndim == 2
+        attention_score = None
+        # Only intra-frame pruning consumes the ViT scores for videos; when
+        # they are extracted for image pruning alone they are dropped here.
+        need_attention_score = self.is_video_intra_pruning_enabled
 
         if video_input["type"] == "video_embeds":
+            if need_attention_score:
+                raise ValueError(
+                    "video_intra_pruning_rate > 0 requires running the vision "
+                    "encoder to obtain ViT attention scores, but pre-computed "
+                    "`video_embeds` were supplied. Pass raw video pixels, or "
+                    "disable intra-frame video pruning."
+                )
             video_embeds = video_input["video_embeds"].type(self.visual.dtype)
         else:
             pixel_values_videos = video_input["pixel_values_videos"].type(
@@ -2355,20 +2411,41 @@ class Qwen3VLForConditionalGeneration(
             )
             if self.use_data_parallel:
                 grid_thw_list = grid_thw.tolist()
-                return run_dp_sharded_mrope_vision_model(
-                    self.visual, pixel_values_videos, grid_thw_list, rope_type="rope_3d"
+                if need_attention_score:
+                    embeds, scores = run_dp_sharded_mrope_vision_model(
+                        self.visual,
+                        pixel_values_videos,
+                        grid_thw_list,
+                        rope_type="rope_3d",
+                        return_aux=True,
+                    )
+                    return embeds, scores
+                return (
+                    run_dp_sharded_mrope_vision_model(
+                        self.visual,
+                        pixel_values_videos,
+                        grid_thw_list,
+                        rope_type="rope_3d",
+                    ),
+                    None,
                 )
             else:
                 video_output = self.visual(pixel_values_videos, grid_thw=grid_thw)
                 if isinstance(video_output, tuple):
-                    video_embeds, _ = video_output
+                    video_embeds, attention_score = video_output
                 else:
                     video_embeds = video_output
 
         # Split concatenated embeddings for each video item.
         merge_size = self.visual.spatial_merge_size
         sizes = (grid_thw.prod(-1) // merge_size // merge_size).tolist()
-        return video_embeds.split(sizes)
+        embeds_split = video_embeds.split(sizes)
+        scores_split = (
+            attention_score.split(sizes)
+            if need_attention_score and attention_score is not None
+            else None
+        )
+        return embeds_split, scores_split
 
     def _postprocess_image_embeds_evs(
         self,
@@ -2442,14 +2519,23 @@ class Qwen3VLForConditionalGeneration(
         self,
         video_embeds_split: tuple[torch.Tensor, ...],
         video_input: Qwen2_5_VLVideoInputs,
+        scores_split: tuple[torch.Tensor, ...] | None = None,
     ) -> tuple[torch.Tensor, ...]:
         """
-        Prunes video embeddings via Efficient Video Sampling (EVS)
-        and then appends mrope positions for each retained embeddings
+        Prunes video embeddings and then appends mrope positions for each
+        retained embedding.
+
+        Pruning runs as a two-stage cascade, either stage being optional:
+          1. intra-frame (VisionZip): drops spatially unimportant tokens of
+             every frame using ViT attention scores.
+          2. inter-frame (EVS / VidCom2): drops temporally redundant tokens of
+             whatever stage 1 left.
 
         Args:
             video_embeds_split: Tuple of video embeddings for each video item.
             video_input: Video input data.
+            scores_split: Per-token ViT attention scores for each video item.
+                Required when intra-frame pruning is enabled.
 
         Returns:
             Tuple of video embeddings for each video item.
@@ -2461,44 +2547,74 @@ class Qwen3VLForConditionalGeneration(
         grid_thw_list = grid_thw.tolist()
         merge_size = self.visual.spatial_merge_size
 
-        # Apply EVS to each video.
+        if self.is_video_intra_pruning_enabled and scores_split is None:
+            raise ValueError(
+                "video_intra_pruning_rate > 0 but no ViT attention scores were "
+                "produced for the video input. This usually means "
+                "extract_vit_attention_score was disabled or the attention "
+                "backend does not support score extraction."
+            )
+
         video_embeds_out = []
         for video_idx, (emb, size) in enumerate(zip(video_embeds_split, grid_thw_list)):
             # Compute positions.
             timestamps = video_input.timestamps[video_idx]
-            num_frames = len(timestamps)
 
             t, h, w = size
+            rows, cols = h // merge_size, w // merge_size
+            tokens_per_frame_base = rows * cols
+            total_tokens = t * tokens_per_frame_base
+
+            # Stage 1: intra-frame (VisionZip) pruning.
+            if self.is_video_intra_pruning_enabled:
+                intra_mask = compute_intra_retention_mask(
+                    scores_split[video_idx],
+                    num_frames=t,
+                    tokens_per_frame=tokens_per_frame_base,
+                    q=self.video_intra_pruning_rate,
+                    mode=self.video_intra_pruning_mode,
+                )
+                emb = emb[intra_mask]
+                tokens_per_frame = compute_intra_retained_tokens_per_frame(
+                    tokens_per_frame_base, self.video_intra_pruning_rate
+                )
+            else:
+                intra_mask = None
+                tokens_per_frame = tokens_per_frame_base
+
+            # Stage 2: inter-frame pruning (EVS or VidCom2).
             if self.is_video_pruning_enabled:
-                # Compute the retention mask for each video (EVS or VidCom2).
                 if self.video_pruning_method == "vidcom2":
                     mask_fn = vidcom2_compute_retention_mask
                 else:
                     mask_fn = compute_retention_mask
-                retention_mask = mask_fn(
+                inter_mask = mask_fn(
                     emb,
                     size,
-                    spatial_merge_size=self.visual.spatial_merge_size,
+                    spatial_merge_size=merge_size,
                     q=self.video_pruning_rate,
+                    tokens_per_frame=tokens_per_frame,
                 )
 
                 with gpu_sync_allowed():
-                    # Apply retention mask.
-                    emb = emb[retention_mask]
+                    emb = emb[inter_mask]
 
-                    # Calculate the actual number of retained tokens per frame.
-                    num_frames, rows, cols = t, h // merge_size, w // merge_size
-                    retention_mask_thw = retention_mask.reshape(num_frames, rows, cols)
+                    # Fold both stages into one mask over the unpruned grid so
+                    # positions and per-frame counts stay addressable.
+                    retention_mask = compose_retention_masks(
+                        intra_mask, inter_mask, total_tokens, emb.device
+                    )
+                    retention_mask_thw = retention_mask.reshape(t, rows, cols)
                     num_tokens_per_frame = (
                         retention_mask_thw.sum(dim=(1, 2)).long().tolist()
                     )
             else:
-                # No video pruning (may still be reached when only image
-                # pruning is enabled): keep all tokens, positions only.
-                feature_size = emb.shape[0] // num_frames
-                num_tokens_per_frame = [feature_size] * num_frames
-                retention_mask = torch.ones(
-                    emb.shape[0], dtype=torch.bool, device=emb.device
+                # No inter-frame pruning. Every frame then keeps exactly
+                # `tokens_per_frame` tokens, which is known without a device
+                # sync (it is also what the processor sized placeholders with).
+                num_tokens_per_frame = [tokens_per_frame] * t
+                retention_mask = compose_retention_masks(
+                    intra_mask, None, total_tokens, emb.device
                 )
 
             emb = self._create_final_video_embeddings(
@@ -2989,15 +3105,17 @@ class Qwen3VLForConditionalGeneration(
                     )
                 multimodal_embeddings.extend(embeds_split)
             if modality == "video":
-                video_embeddings = self._process_video_input(multimodal_input)
+                video_embeddings, video_scores = self._process_video_input(
+                    multimodal_input
+                )
                 # NOTE: when any pruning is enabled (image or video),
                 # recompute_mrope_positions() strips the trailing position
                 # channels from *all* media embeddings, so video embeddings
                 # must carry positions too even when only image pruning is on
-                # (in that case EVS keeps all tokens).
+                # (in that case both video stages keep all tokens).
                 if self.is_multimodal_pruning_enabled:
                     video_embeddings = self._postprocess_video_embeds_evs(
-                        video_embeddings, multimodal_input
+                        video_embeddings, multimodal_input, video_scores
                     )
                 multimodal_embeddings.extend(video_embeddings)
 

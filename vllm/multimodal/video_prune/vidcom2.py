@@ -35,24 +35,31 @@ def compute_retention_mask(
     video_size_thw: torch.LongTensor | tuple[int, int, int],
     spatial_merge_size: int,
     q: float,
+    tokens_per_frame: int | None = None,
 ) -> torch.Tensor:
     """Compute the VidCom2 retention mask for a single video.
 
     Args:
-        video_embeds: `(T*H*W/merge^2, hidden_size)` post-ViT token features.
+        video_embeds: `(T*tokens_per_frame, hidden_size)` post-ViT features.
         video_size_thw: `(T, H, W)` grid dimensions.
         spatial_merge_size: ViT spatial merge factor (e.g. 2).
         q: Pruning fraction in `[0, 1)`; retention ratio is `1 - q`.
+        tokens_per_frame: Tokens per frame actually present in
+            `video_embeds`. Defaults to the full post-merger grid
+            `H // spatial_merge_size * W // spatial_merge_size`; pass an
+            explicit value when an earlier stage (intra-frame pruning) already
+            reduced each frame to a smaller, but still uniform, token count.
 
     Returns:
-        Flat bool tensor of shape `(T*H*W/merge^2,)`, True for retained
+        Flat bool tensor of shape `(T*tokens_per_frame,)`, True for retained
         tokens. The True count equals `compute_retained_tokens_count` so
         placeholders sized at prompt-processing time match exactly.
     """
     T, H, W = map(int, video_size_thw)
-    rows = H // spatial_merge_size
-    cols = W // spatial_merge_size
-    tokens_per_frame = rows * cols
+    if tokens_per_frame is None:
+        rows = H // spatial_merge_size
+        cols = W // spatial_merge_size
+        tokens_per_frame = rows * cols
     total_tokens = T * tokens_per_frame
 
     device = video_embeds.device
