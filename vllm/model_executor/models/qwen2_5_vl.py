@@ -1204,6 +1204,21 @@ class Qwen2_5_VisionTransformer(nn.Module):
             score = attention_score.view(-1, self.spatial_merge_unit).mean(dim=1)
             score = score[reverse_indices]
             return hidden_states, score
+        if self.extract_vit_attention_score:
+            # Fail loudly instead of letting callers fall back to a score of
+            # zeros: `run_dp_sharded_mrope_vision_model` pads a missing aux
+            # tensor with zeros before all-gathering it, so the data-parallel
+            # path can never tell "no score" apart from "score is zero" and
+            # would silently keep the first k tokens (the top rows of the
+            # image) instead of the most important ones.
+            raise RuntimeError(
+                "ViT attention score extraction is enabled (required by "
+                "image_pruning_rate) but the multi-modal encoder attention "
+                f"backend {self.attn_backend} did not produce one. Score "
+                "extraction is only implemented for FlashAttention backends; "
+                "select one with --mm-encoder-attn-backend, or disable "
+                "pruning."
+            )
         return hidden_states
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
@@ -1567,6 +1582,8 @@ class Qwen2_5_VLForConditionalGeneration(
                     and self.image_pruning_rate > 0.0
                 )
                 if need_attention_score:
+                    # The vision tower now raises when it cannot produce a
+                    # score, so `scores` is guaranteed to be populated here.
                     embeds, scores = run_dp_sharded_mrope_vision_model(
                         self.visual,
                         pixel_values,
@@ -1574,8 +1591,6 @@ class Qwen2_5_VLForConditionalGeneration(
                         rope_type="rope_3d",
                         return_aux=True,
                     )
-                    if scores is None:
-                        return embeds, None
                     return embeds, scores
                 embeds = run_dp_sharded_mrope_vision_model(
                     self.visual, pixel_values, grid_thw_list, rope_type="rope_3d"
