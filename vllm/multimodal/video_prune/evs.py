@@ -338,38 +338,68 @@ def recompute_mrope_positions(
                 vision_start_indices, num_computed_tokens
             )
 
-        # For Qwen3 VL, mm_pos includes timestamp tokens before vision_start
-        # when starting a new media. Adjust global_mm_start to point to where
-        # the sequence actually begins (before timestamp tokens).
-        # Pure video-embedding blocks (e.g. select_token_id mode where only
-        # video tokens carry embeddings) have no timestamp rows, so the
-        # adjustment must be skipped to avoid an off-by-one shift.
+        # Qwen3-VL's newer HF processor preserves the outer vision markers
+        # while expanding the bare video token into timestamp-prefixed frame
+        # blocks. Consequently, the first vision_start in input_ids may be the
+        # outer wrapper rather than the first frame marker. Align the mixed
+        # embedding block by its first actual video row instead; this works for
+        # both the old format (no outer wrapper) and the new nested format.
         adjusted_for_timestamps = False
+        first_video_row = None
         if (
             mm_pos.shape[0] == 5
             and mm_embeddings_seen == 0
             and has_video_tokens
             and num_timestamp_tokens > 0
         ):
-            # NOTE: -1 is because there is a vision start token right after
-            # timestamp tokens before any video embeddings appear.
-
-            # Adjust global_mm_start to point to the first timestamp token
-            # instead of the vision_start token.
-            global_mm_start -= num_timestamp_tokens
+            first_video_row = int((mm_pos[4, :] == 1).nonzero(as_tuple=True)[0][0])
+            search_from = max(num_computed_tokens, global_mm_start)
+            arange = torch.arange(N, device=input_ids.device)
+            video_after = (video_mask & (arange >= search_from)).nonzero(as_tuple=True)[
+                0
+            ]
+            if video_after.numel() == 0:
+                raise IndexError(
+                    "recompute_mrope_positions: no video token found for "
+                    "timestamp-prefixed Qwen3-VL media block"
+                )
+            local_start = int(video_after[0].item()) - first_video_row
             adjusted_for_timestamps = True
 
-        # Offset calculation depends on whether we adjusted for timestamp tokens
+        # Offset calculation depends on whether we aligned a timestamp-prefixed block.
         if adjusted_for_timestamps:
-            # Start from position before the first timestamp token
-            base = positions[-1, global_mm_start - 1] + 1
-            local_start = global_mm_start + mm_embeddings_seen
+            # Start from the position immediately before the first timestamp.
+            base = (
+                positions[-1, local_start - 1] + 1
+                if local_start > 0
+                else positions.new_tensor(0)
+            )
         else:
             # Original logic: start after vision_start_token
             base = positions[-1, global_mm_start] + 1
             local_start = global_mm_start + 1 + mm_embeddings_seen
 
         local_end = local_start + mm_pos.shape[1]
+        if not (0 <= local_start <= local_end <= N):
+            raise RuntimeError(
+                f"recompute_mrope_positions: position slice out of bounds. "
+                f"local_start={local_start}, local_end={local_end}, N={N}, "
+                f"mm_pos.shape={list(mm_pos.shape)}, "
+                f"global_mm_start={global_mm_start}, "
+                f"mm_embeddings_seen={mm_embeddings_seen}, "
+                f"adjusted_for_timestamps={adjusted_for_timestamps}, "
+                f"num_timestamp_tokens={num_timestamp_tokens}, "
+                f"first_video_row={first_video_row}, "
+                f"has_video_tokens={has_video_tokens}, "
+                f"num_computed_tokens={num_computed_tokens}, "
+                f"positions.shape={list(positions.shape)}, "
+                f"vision_start_indices={vision_start_indices.tolist()}, "
+                f"total_mm_tokens={total_mm_tokens}, "
+                f"seen_mm_tokens={seen_mm_tokens}, "
+                f"media_mask.sum()={media_mask.sum().item()}, "
+                f"input_ids[:20]={input_ids[:20].tolist()}, "
+                f"len(multimodal_positions)={len(multimodal_positions)}"
+            )
         positions[:, local_start:local_end] = mm_pos[0:3] + base
 
         # For Qwen3 VL (5-channel), use the maximum position reached across
