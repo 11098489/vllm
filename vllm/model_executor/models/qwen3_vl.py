@@ -87,6 +87,7 @@ from vllm.multimodal.inputs import (
     MultiModalFieldElem,
     MultiModalKwargsItem,
     MultiModalKwargsItems,
+    MultiModalPositionSlice,
     PlaceholderRange,
     VideoItem,
 )
@@ -103,6 +104,7 @@ from vllm.multimodal.video_prune.evs import (
     compute_retained_tokens_count,
     compute_retention_mask,
     recompute_mrope_positions,
+    recompute_mrope_positions_from_slices,
 )
 from vllm.multimodal.video_prune.intra_frame import (
     compose_retention_masks,
@@ -1849,6 +1851,7 @@ class Qwen3VLForConditionalGeneration(
     supports_encoder_tp_data = True
 
     supported_video_pruning_methods = ("evs", "vidcom2")
+    supports_mrope_position_slices = True
 
     # To ensure correct weight loading and mapping.
     hf_to_vllm_mapper = WeightsMapper(
@@ -2898,11 +2901,62 @@ class Qwen3VLForConditionalGeneration(
         input_tokens: list[int],
         mm_features: list[MultiModalFeatureSpec],
     ) -> tuple[torch.Tensor, int]:
+        if self.is_multimodal_pruning_enabled:
+            return self._get_pruned_mrope_input_positions(
+                input_tokens=input_tokens,
+                mm_features=mm_features,
+                config=self.config,
+            )
         return self._get_mrope_input_positions(
             input_tokens=input_tokens,
             mm_features=mm_features,
             config=self.config,
         )
+
+    @staticmethod
+    def _get_pruned_mrope_input_positions(
+        input_tokens: list[int],
+        mm_features: list[MultiModalFeatureSpec],
+        config: Qwen3VLConfig,
+    ) -> tuple[torch.Tensor, int]:
+        """按原始网格预留跨度，使文本和媒体原点不依赖实际保留的 token。"""
+        positions = np.empty((3, len(input_tokens)), dtype=np.int64)
+        cursor = 0
+        next_position = 0
+        for (
+            offset,
+            height,
+            width,
+            count,
+        ) in Qwen3VLForConditionalGeneration._iter_mm_grid_hw(
+            input_tokens,
+            mm_features,
+            video_token_id=config.video_token_id,
+            vision_start_token_id=config.vision_start_token_id,
+            vision_end_token_id=config.vision_end_token_id,
+            spatial_merge_size=config.vision_config.spatial_merge_size,
+        ):
+            if not cursor <= offset <= offset + count <= len(input_tokens):
+                raise ValueError("Invalid multimodal placeholder layout for M-RoPE")
+
+            text_length = offset - cursor
+            positions[:, cursor:offset] = np.arange(text_length) + next_position
+            next_position += text_length
+            if count:
+                # 集中占位符仅占一个真实帧的跨度，具体位置由 encoder 元数据覆盖。
+                slots = np.arange(count) % (height * width)
+                positions[0, offset : offset + count] = next_position
+                positions[1, offset : offset + count] = slots // width + next_position
+                positions[2, offset : offset + count] = slots % width + next_position
+
+            # 空帧也占用原始坐标跨度；后续文本及 decode delta 必须提前确定。
+            next_position += max(height, width)
+            cursor = offset + count
+
+        text_length = len(input_tokens) - cursor
+        positions[:, cursor:] = np.arange(text_length) + next_position
+        delta = next_position + text_length - len(input_tokens)
+        return torch.from_numpy(positions), delta
 
     @staticmethod
     def _get_mrope_input_positions(
@@ -2985,6 +3039,30 @@ class Qwen3VLForConditionalGeneration(
         llm_positions = np.concatenate(llm_pos_ids_list, axis=1).reshape(3, -1)
         mrope_position_delta = (llm_positions.max() + 1 - len(input_tokens)).item()
         return torch.from_numpy(llm_positions), mrope_position_delta
+
+    @staticmethod
+    def recompute_mrope_positions_with_layout(
+        multimodal_embeddings: Sequence[torch.Tensor],
+        mrope_positions: torch.Tensor,
+        mrope_position_delta: int,
+        num_computed_tokens: int,
+        mm_position_slices: Sequence[MultiModalPositionSlice],
+    ) -> tuple[Sequence[torch.Tensor], torch.Tensor, int]:
+        """按真实分片布局更新位置，不猜测锚点、不重复移动后续文本。"""
+        if any(mm.ndim != 2 or mm.shape[1] < 5 for mm in multimodal_embeddings):
+            raise ValueError("Qwen3-VL pruning embeddings require 5 position channels")
+        with gpu_sync_allowed():
+            positions = recompute_mrope_positions_from_slices(
+                [mm[:, -5:-2].T for mm in multimodal_embeddings],
+                mrope_positions,
+                num_computed_tokens,
+                mm_position_slices,
+            )
+        return (
+            [mm[:, :-5] for mm in multimodal_embeddings],
+            positions,
+            mrope_position_delta,
+        )
 
     def recompute_mrope_positions(
         self,

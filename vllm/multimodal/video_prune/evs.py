@@ -9,8 +9,12 @@
 # license agreement from NVIDIA CORPORATION is strictly prohibited.
 
 import typing
+from collections.abc import Sequence
 
 import torch
+
+if typing.TYPE_CHECKING:
+    from vllm.multimodal.inputs import MultiModalPositionSlice
 
 
 def compute_retained_tokens_count(
@@ -158,6 +162,58 @@ def compute_mrope_for_media(
     )
 
     positions = torch.stack([t_index, h_index, w_index, llm_grid_w], dim=1)
+    return positions
+
+
+def recompute_mrope_positions_from_slices(
+    multimodal_positions: Sequence[torch.Tensor],
+    mrope_positions: torch.Tensor,
+    num_computed_tokens: int,
+    mm_position_slices: Sequence["MultiModalPositionSlice"],
+) -> torch.Tensor:
+    """按真实布局写回完整媒体相对坐标，保留已计算前缀及非媒体位置。"""
+    if len(multimodal_positions) != len(mm_position_slices):
+        raise ValueError("Each multimodal embedding slice needs a position layout")
+    if mrope_positions.ndim != 2 or mrope_positions.shape[0] != 3:
+        raise ValueError("Expected M-RoPE positions with shape (3, prompt_length)")
+
+    positions = mrope_positions.clone()
+    prompt_length = positions.shape[1]
+    for local_positions, layout in zip(multimodal_positions, mm_position_slices):
+        placeholder = layout.mm_position
+        if not (
+            0
+            <= placeholder.offset
+            <= placeholder.offset + placeholder.length
+            <= prompt_length
+        ):
+            raise ValueError("Multimodal placeholder is outside the prompt")
+
+        targets = torch.arange(layout.start, layout.end, device=positions.device)
+        if placeholder.is_embed is not None:
+            if placeholder.is_embed.shape != (placeholder.length,):
+                raise ValueError("Multimodal embedding mask has an invalid length")
+            mask = placeholder.is_embed[layout.start : layout.end].to(
+                device=positions.device, dtype=torch.bool
+            )
+            targets = targets[mask]
+        targets = targets + placeholder.offset
+        if local_positions.shape != (3, targets.numel()):
+            raise ValueError(
+                "Multimodal position rows do not match the placeholder slice: "
+                f"positions={tuple(local_positions.shape)}, "
+                f"targets={targets.numel()}, offset={placeholder.offset}, "
+                f"start={layout.start}, end={layout.end}"
+            )
+        if targets.numel() == 0:
+            continue
+
+        # 使用完整媒体的时间维原点，避免跨片重复叠加前面帧的位置跨度。
+        base = mrope_positions[0, placeholder.offset]
+        values = local_positions.to(device=positions.device, dtype=positions.dtype)
+        writable = targets >= num_computed_tokens
+        positions[:, targets[writable]] = values[:, writable] + base
+
     return positions
 
 

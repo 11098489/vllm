@@ -48,7 +48,11 @@ if TYPE_CHECKING:
     from vllm.model_executor.layers.mamba.mamba_utils import MambaStateCopyFunc
     from vllm.model_executor.models.interfaces_base import VllmModel
     from vllm.model_executor.models.utils import WeightsMapper
-    from vllm.multimodal.inputs import MultiModalFeatureSpec, MultiModalKwargsItem
+    from vllm.multimodal.inputs import (
+        MultiModalFeatureSpec,
+        MultiModalKwargsItem,
+        MultiModalPositionSlice,
+    )
     from vllm.multimodal.registry import _ProcessorFactories
     from vllm.sequence import IntermediateTensors
     from vllm.tasks import ScoreType
@@ -484,6 +488,25 @@ class SupportsMultiModalPruning(Protocol):
     """
 
     supports_multimodal_pruning: ClassVar[Literal[True]] = True
+
+    supports_mrope_position_slices: ClassVar[bool] = False
+    """是否通过显式 placeholder 分片布局更新 M-RoPE。"""
+
+    def recompute_mrope_positions_with_layout(
+        self,
+        multimodal_embeddings: Sequence[torch.Tensor],
+        mrope_positions: torch.Tensor,
+        mrope_position_delta: int,
+        num_computed_tokens: int,
+        mm_position_slices: Sequence["MultiModalPositionSlice"],
+    ) -> tuple[Sequence[torch.Tensor], Tensor, int]:
+        """按真实 token 布局重算当前分片，并移除位置通道。
+
+        启用此接口的模型必须在初始化时确定完整媒体原点、非 embedding
+        位置和绝对 delta，确保跳过媒体的前缀缓存命中不依赖 encoder 输出。
+        分片的相对坐标仍以完整媒体为原点，不以当前分片为原点。
+        """
+        raise NotImplementedError
 
     supported_video_pruning_methods: ClassVar[tuple["VideoPruningMethod", ...]] = (
         "evs",

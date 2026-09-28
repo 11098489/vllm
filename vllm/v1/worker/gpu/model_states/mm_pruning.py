@@ -5,6 +5,7 @@ import torch.nn as nn
 
 from vllm.config import ModelConfig
 from vllm.model_executor.models.interfaces import supports_multimodal_pruning
+from vllm.multimodal.inputs import MultiModalPositionSlice
 from vllm.multimodal.utils import (
     copy_mm_embedding_modality,
     get_mm_features_in_window,
@@ -70,7 +71,10 @@ class MultiModalPruner:
         for batch_idx, req_id in enumerate(input_batch.req_ids):
             num_computed = num_computed_list[batch_idx]
             query_end = num_computed + num_scheduled_list[batch_idx]
-            num_req_embeds = self._num_window_embeds(req_id, num_computed, query_end)
+            mm_position_slices = self._window_position_slices(
+                req_id, num_computed, query_end
+            )
+            num_req_embeds = len(mm_position_slices)
             if num_req_embeds == 0:
                 continue
             req_embeds = mm_embeds[pos : pos + num_req_embeds]
@@ -78,16 +82,31 @@ class MultiModalPruner:
 
             req_idx = req_idx_list[batch_idx]
             prefill_len = prefill_lens_list[batch_idx]
-            input_ids = req_states.all_token_ids.gpu[req_idx, :prefill_len]
             mrope_positions = self.rope_state.read_prefill_positions(
                 req_idx, prefill_len
             ).long()
-            req_cleaned, new_positions, delta = self.model.recompute_mrope_positions(
-                input_ids=input_ids,
-                multimodal_embeddings=req_embeds,
-                mrope_positions=mrope_positions,
-                num_computed_tokens=num_computed,
-            )
+            if getattr(self.model, "supports_mrope_position_slices", False):
+                req_cleaned, new_positions, delta = (
+                    self.model.recompute_mrope_positions_with_layout(
+                        multimodal_embeddings=req_embeds,
+                        mrope_positions=mrope_positions,
+                        mrope_position_delta=int(
+                            self.rope_state.prefill_delta.np[req_idx]
+                        ),
+                        num_computed_tokens=num_computed,
+                        mm_position_slices=mm_position_slices,
+                    )
+                )
+            else:
+                input_ids = req_states.all_token_ids.gpu[req_idx, :prefill_len]
+                req_cleaned, new_positions, delta = (
+                    self.model.recompute_mrope_positions(
+                        input_ids=input_ids,
+                        multimodal_embeddings=req_embeds,
+                        mrope_positions=mrope_positions,
+                        num_computed_tokens=num_computed,
+                    )
+                )
             self.rope_state.update_prefill_positions(req_idx, new_positions, delta)
             cleaned.extend(
                 copy_mm_embedding_modality(src, dst)
@@ -97,20 +116,15 @@ class MultiModalPruner:
         assert pos == len(mm_embeds)
         return cleaned
 
-    def _num_window_embeds(self, req_id: str, query_start: int, query_end: int) -> int:
-        """Count the media items contributing embeddings to [query_start,
-        query_end), mirroring EncoderRunner.gather_mm_embeddings' per-request
-        windowing so the flat mm_embeds list can be re-segmented per request.
-
-        Note: This logic is intentionally duplicated here rather than being emitted
-        from gather_mm_embeddings, to keep the main path cleaner, since this is a niche
-        feature.
-        """
+    def _window_position_slices(
+        self, req_id: str, query_start: int, query_end: int
+    ) -> list[MultiModalPositionSlice]:
+        """与 encoder gather 使用相同窗口，令分组计数和位置布局保持一致。"""
         mm_features = self.encoder_cache.mm_features[req_id]
         lo, hi = get_mm_features_in_window(
             mm_features, start=query_start, end=query_end
         )
-        count = 0
+        slices: list[MultiModalPositionSlice] = []
         for mm_feature in mm_features[lo:hi]:
             pos_info = mm_feature.mm_position
             start_idx = max(query_start - pos_info.offset, 0)
@@ -119,8 +133,8 @@ class MultiModalPruner:
                 start_idx, end_idx
             )
             if embeds_start != embeds_end:
-                count += 1
-        return count
+                slices.append(MultiModalPositionSlice(pos_info, start_idx, end_idx))
+        return slices
 
 
 def maybe_create_mm_pruner(

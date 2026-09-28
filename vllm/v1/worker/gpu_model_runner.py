@@ -105,6 +105,7 @@ from vllm.multimodal.encoder_budget import MultiModalBudget
 from vllm.multimodal.inputs import (
     BatchedTensorInputs,
     MultiModalKwargsItem,
+    MultiModalPositionSlice,
     PlaceholderRange,
 )
 from vllm.multimodal.utils import (
@@ -3314,6 +3315,7 @@ class GPUModelRunner(
 
         for req_id in self.input_batch.req_ids:
             mm_embeds_req: list[torch.Tensor] = []
+            mm_position_slices: list[MultiModalPositionSlice] = []
 
             num_scheduled_tokens = scheduler_output.num_scheduled_tokens[req_id]
             req_state = self.requests[req_id]
@@ -3376,25 +3378,49 @@ class GPUModelRunner(
                     ] |= is_embed
                 set_mm_embedding_modality(mm_embeds_item, mm_feature.modality)
                 mm_embeds_req.append(mm_embeds_item)
+                mm_position_slices.append(
+                    MultiModalPositionSlice(pos_info, start_idx, end_idx)
+                )
 
             if self.is_multimodal_pruning_enabled and self.uses_mrope and mm_embeds_req:
                 assert req_state.mrope_positions is not None
-                should_sync_mrope_positions = True
                 old_mm_embeds_req = mm_embeds_req
-                mm_embeds_req, new_mrope_positions, new_delta = (
-                    self.model.recompute_mrope_positions(
-                        input_ids=req_state.prompt_token_ids,
-                        multimodal_embeddings=mm_embeds_req,
-                        mrope_positions=req_state.mrope_positions,
-                        num_computed_tokens=req_state.num_computed_tokens,
-                    )
+                uses_position_slices = getattr(
+                    self.model, "supports_mrope_position_slices", False
                 )
+                if uses_position_slices and shift_computed_tokens:
+                    # Draft 复用 target 的位置，只移除消费分片上的位置通道。
+                    mm_embeds_req = [
+                        mm[:, : self.inputs_embeds_size] for mm in mm_embeds_req
+                    ]
+                else:
+                    should_sync_mrope_positions = True
+                    if uses_position_slices:
+                        assert req_state.mrope_position_delta is not None
+                        mm_embeds_req, new_mrope_positions, new_delta = (
+                            self.model.recompute_mrope_positions_with_layout(
+                                multimodal_embeddings=mm_embeds_req,
+                                mrope_positions=req_state.mrope_positions,
+                                mrope_position_delta=req_state.mrope_position_delta,
+                                num_computed_tokens=num_computed_tokens,
+                                mm_position_slices=mm_position_slices,
+                            )
+                        )
+                    else:
+                        mm_embeds_req, new_mrope_positions, new_delta = (
+                            self.model.recompute_mrope_positions(
+                                input_ids=req_state.prompt_token_ids,
+                                multimodal_embeddings=mm_embeds_req,
+                                mrope_positions=req_state.mrope_positions,
+                                num_computed_tokens=req_state.num_computed_tokens,
+                            )
+                        )
+                    req_state.mrope_positions.copy_(new_mrope_positions)
+                    req_state.mrope_position_delta = new_delta
                 mm_embeds_req = [
                     copy_mm_embedding_modality(src, dst)
                     for src, dst in zip(old_mm_embeds_req, mm_embeds_req)
                 ]
-                req_state.mrope_positions.copy_(new_mrope_positions)
-                req_state.mrope_position_delta = new_delta
 
             mm_embeds.extend(mm_embeds_req)
             req_start_idx += num_scheduled_tokens

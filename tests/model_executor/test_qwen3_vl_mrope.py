@@ -1,19 +1,86 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+from __future__ import annotations
+
+import ast
 import dataclasses
 import random
+from contextlib import nullcontext
 from dataclasses import dataclass
+from functools import cached_property
+from pathlib import Path
+from types import SimpleNamespace
 
+import numpy as np
 import pytest
 import torch
 
-from vllm.model_executor.models.qwen3_vl import Qwen3VLForConditionalGeneration
-from vllm.multimodal.inputs import (
-    MultiModalFeatureSpec,
-    MultiModalFieldElem,
-    MultiModalKwargsItem,
-    PlaceholderRange,
+# 直接执行生产方法的 AST，避免纯位置测试依赖模型加载和 CUDA 扩展。
+_ROOT = Path(__file__).resolve().parents[2]
+_PRODUCTION = {
+    "__name__": __name__,
+    "torch": torch,
+    "np": np,
+    "dataclass": dataclass,
+    "cached_property": cached_property,
+    "MultiModalFeatureSpec": SimpleNamespace,
+    "MultiModalFieldElem": SimpleNamespace,
+    "MultiModalKwargsItem": dict,
+    "gpu_sync_allowed": nullcontext,
+    "_cached_tensor": lambda value, **kwargs: torch.tensor(value, **kwargs),
+    "PromptUpdateDetails": SimpleNamespace(
+        from_seq=lambda ids: SimpleNamespace(full=ids),
+        select_token_id=lambda ids, token: SimpleNamespace(full=ids),
+    ),
+}
+
+
+def _load_nodes(path, names, class_methods=None):
+    tree = ast.parse((_ROOT / path).read_text(encoding="utf-8"))
+    nodes = [node for node in tree.body if getattr(node, "name", None) in names]
+    if class_methods is not None:
+        for node in nodes:
+            node.bases = []
+            node.decorator_list = []
+            node.body = [
+                method
+                for method in node.body
+                if getattr(method, "name", None) in class_methods
+            ]
+    module = ast.fix_missing_locations(ast.Module(body=nodes, type_ignores=[]))
+    exec(compile(module, str(_ROOT / path), "exec"), _PRODUCTION)
+
+
+_load_nodes(
+    "vllm/multimodal/inputs.py", {"PlaceholderRange", "MultiModalPositionSlice"}
 )
+MultiModalFeatureSpec = MultiModalFieldElem = SimpleNamespace
+MultiModalKwargsItem = dict
+_load_nodes(
+    "vllm/multimodal/video_prune/evs.py",
+    {"recompute_mrope_positions_from_slices"},
+)
+_load_nodes(
+    "vllm/model_executor/models/qwen3_vl.py",
+    {"Qwen3VLForConditionalGeneration"},
+    {
+        "_iter_mm_grid_hw",
+        "_get_mrope_input_positions",
+        "_get_pruned_mrope_input_positions",
+        "get_mrope_input_positions",
+        "recompute_mrope_positions_with_layout",
+        "_get_expanded_positions",
+    },
+)
+_load_nodes(
+    "vllm/model_executor/models/qwen3_vl.py",
+    {"Qwen3VLMultiModalProcessor"},
+    {"get_video_repl"},
+)
+Qwen3VLForConditionalGeneration = _PRODUCTION["Qwen3VLForConditionalGeneration"]
+PlaceholderRange = _PRODUCTION["PlaceholderRange"]
+MultiModalPositionSlice = _PRODUCTION["MultiModalPositionSlice"]
+pytestmark = pytest.mark.cpu_test
 
 
 @pytest.fixture(autouse=True, scope="module")
@@ -215,23 +282,301 @@ def test_match_qwen3vl_mrope_evs_on(
 
     expected_mrope_masked = expected_mrope[:, whole_sequence_retention_mask]
 
-    # Initialize computed_mrope with sequential positions for all prefix tokens
-    computed_mrope = torch.empty((3, len(input_tokens_pruned)), dtype=torch.long)
-    computed_mrope[:, 0 : len(prefix_tokens)] = expected_mrope[
-        :, 0 : len(prefix_tokens)
-    ]
-
-    # Paranoia check that computed_mrope is wrong.
-    assert not torch.equal(computed_mrope, expected_mrope_masked)
-
-    _, actual_mrope, _ = Qwen3VLForConditionalGeneration._recompute_mrope_positions(
-        input_ids=input_tokens_pruned,
-        multimodal_embeddings=multimodal_embeddings,
-        mrope_positions=computed_mrope,
-        num_computed_tokens=len(prefix_tokens),
-        vision_start_token_id=hf_config.vision_start_token_id,
-        image_token_id=hf_config.image_token_id,
-        video_token_id=hf_config.video_token_id,
+    # 与 runner 一致，使用完整初始化表及真实媒体占位符，而非未初始化的内存。
+    placeholder = PlaceholderRange(len(prefix_tokens), len(video_tokens_pruned))
+    mm_feature.mm_position = placeholder
+    computed_mrope, delta = (
+        Qwen3VLForConditionalGeneration._get_pruned_mrope_input_positions(
+            input_tokens_pruned, [mm_feature], hf_config
+        )
     )
+    _, actual_mrope, actual_delta = (
+        Qwen3VLForConditionalGeneration.recompute_mrope_positions_with_layout(
+            multimodal_embeddings=multimodal_embeddings,
+            mrope_positions=computed_mrope,
+            mrope_position_delta=delta,
+            num_computed_tokens=len(prefix_tokens),
+            mm_position_slices=[
+                MultiModalPositionSlice(placeholder, 0, placeholder.length)
+            ],
+        )
+    )
+    assert actual_delta == delta
 
     assert torch.equal(actual_mrope, expected_mrope_masked)
+
+
+def _video_case(kept, *, sparse=False, wrapper=True, height=2, width=3, merge=1):
+    config = DummyConfig(vision_config=DummyVisionConfig(merge))
+    prefix = [11, 12, 13] + ([VISION_START_TOKEN_ID] if wrapper else [])
+    suffix = ([VISION_END_TOKEN_ID] if wrapper else []) + [21, 22]
+    full, actual, placeholder_tokens, keep_rows = [], [], [], []
+    grid = [len(kept), height * merge, width * merge]
+    counts = [len(indices) for indices in kept]
+    placeholder_counts = counts if sparse else [sum(counts)] + [0] * (len(kept) - 1)
+    for frame, indices in enumerate(kept):
+        timestamp = [31 + frame] * (6 + frame % 2)
+        head = timestamp + [VISION_START_TOKEN_ID]
+        tail = [VISION_END_TOKEN_ID]
+        full.extend(head + [VIDEO_TOKEN_ID] * height * width + tail)
+        actual.extend(head + [VIDEO_TOKEN_ID] * len(indices) + tail)
+        placeholder_tokens.extend(
+            head + [VIDEO_TOKEN_ID] * placeholder_counts[frame] + tail
+        )
+        keep_rows.extend(
+            [True] * len(head) + [i in indices for i in range(height * width)] + [True]
+        )
+    full_feature = MultiModalFeatureSpec(
+        modality="video",
+        data={"video_grid_thw": SimpleNamespace(data=torch.tensor(grid))},
+        mm_position=PlaceholderRange(len(prefix), len(full)),
+    )
+    original, original_delta = (
+        Qwen3VLForConditionalGeneration._get_mrope_input_positions(
+            prefix + full + suffix, [full_feature], config
+        )
+    )
+    retained_rows = torch.tensor(keep_rows)
+    expected = original[
+        :, torch.tensor([True] * len(prefix) + keep_rows + [True] * len(suffix))
+    ]
+    actual_ids = torch.tensor(actual)
+    is_video = actual_ids == VIDEO_TOKEN_ID
+    placeholder = PlaceholderRange(
+        len(prefix), len(actual), is_video if sparse else None
+    )
+    feature = SimpleNamespace(
+        modality="video", data=full_feature.data, mm_position=placeholder
+    )
+    prompt = prefix + placeholder_tokens + suffix
+    initial, delta = Qwen3VLForConditionalGeneration._get_pruned_mrope_input_positions(
+        prompt, [feature], config
+    )
+    local = original[:, len(prefix) : len(prefix) + len(full)][
+        :, retained_rows
+    ].T - len(prefix)
+    metadata = torch.cat(
+        [local, (actual_ids == VISION_START_TOKEN_ID)[:, None], is_video[:, None]],
+        dim=1,
+    )
+    embeds = torch.cat(
+        [torch.arange(len(actual) * 4).reshape(-1, 4), metadata], dim=1
+    ).float()
+    if sparse:
+        embeds = embeds[is_video]
+    assert delta == original_delta + len(full) - len(actual)
+    return SimpleNamespace(
+        initial=initial,
+        expected=expected,
+        delta=delta,
+        embeds=embeds,
+        placeholder=placeholder,
+        feature=feature,
+        prompt=prompt,
+        config=config,
+        grid=grid,
+        actual_ids=actual_ids,
+        metadata=metadata,
+        retention_mask=torch.tensor(
+            [i in indices for indices in kept for i in range(height * width)]
+        ),
+    )
+
+
+def _recompute_window(case, positions, start, end):
+    placeholder = case.placeholder
+    lo = max(0, start - placeholder.offset)
+    hi = min(placeholder.length, end - placeholder.offset)
+    if lo >= hi:
+        slices, embeds = [], []
+    else:
+        first, last = placeholder.get_embeds_indices_in_range(lo, hi)
+        slices = [MultiModalPositionSlice(placeholder, lo, hi)]
+        embeds = [case.embeds[first:last]]
+    cleaned, updated, delta = (
+        Qwen3VLForConditionalGeneration.recompute_mrope_positions_with_layout(
+            embeds, positions, case.delta, start, slices
+        )
+    )
+    assert delta == case.delta
+    for before, after in zip(embeds, cleaned):
+        torch.testing.assert_close(after, before[:, :-5])
+    torch.testing.assert_close(updated[:, :start], positions[:, :start])
+    return updated
+
+
+@pytest.mark.parametrize(
+    "kept",
+    [
+        [[], [0, 5], [2]],
+        [[], [], [1, 5]],
+        [[1, 5], [0], [3]],
+        [[], list(range(6)), list(range(6))],
+        [[], [], []],
+    ],
+)
+@pytest.mark.parametrize("wrapper", [False, True])
+@pytest.mark.parametrize("sparse", [False, True])
+@pytest.mark.parametrize("chunk_size", [1, 7, 19, 1000])
+def test_pruned_layout_and_chunked_prefill(kept, wrapper, sparse, chunk_size):
+    case = _video_case(kept, sparse=sparse, wrapper=wrapper)
+    original_cache = case.embeds.clone()
+    positions = case.initial.clone()
+    for start in range(0, len(case.prompt), chunk_size):
+        end = min(len(case.prompt), start + chunk_size)
+        positions = _recompute_window(case, positions, start, end)
+        torch.testing.assert_close(positions[:, start:end], case.expected[:, start:end])
+    torch.testing.assert_close(positions, case.expected)
+    torch.testing.assert_close(case.embeds, original_cache)
+
+
+@pytest.mark.parametrize("sparse", [False, True])
+@pytest.mark.parametrize("start", [0, 4, 11, 12, 19, 22, 29, 32])
+def test_cold_prefix_cache_inside_or_after_media(sparse, start):
+    case = _video_case([[], [], [1, 5]], sparse=sparse)
+    positions = _recompute_window(case, case.initial, start, len(case.prompt))
+    torch.testing.assert_close(positions[:, start:], case.expected[:, start:])
+    torch.testing.assert_close(positions[:, :start], case.initial[:, :start])
+
+
+@pytest.mark.parametrize("sparse", [False, True])
+@pytest.mark.parametrize("merge", [1, 2])
+@pytest.mark.parametrize("height,width", [(1, 5), (5, 1), (2, 3)])
+def test_expanded_metadata_matches_original_grid(sparse, merge, height, width):
+    kept = [[], [0, height * width - 1], [1]]
+    case = _video_case(kept, sparse=sparse, height=height, width=width, merge=merge)
+    model = Qwen3VLForConditionalGeneration()
+    model.config = case.config
+    model.is_multimodal_pruning_enabled = True
+    model.visual = SimpleNamespace(spatial_merge_size=merge)
+    model._tokenizer = SimpleNamespace(
+        encode=lambda text, **kwargs: (
+            [31 + int(float(text[1:].split()[0]))]
+            * (6 + int(float(text[1:].split()[0])) % 2)
+        )
+    )
+    metadata = model._get_expanded_positions(
+        device="cpu",
+        seq_len=len(case.actual_ids),
+        video_grid_thw=case.grid,
+        num_tokens_per_frame=[len(indices) for indices in kept],
+        timestamps=[0, 1, 2],
+        is_video_embed=case.actual_ids == VIDEO_TOKEN_ID,
+        is_vision_start=case.actual_ids == VISION_START_TOKEN_ID,
+        retention_mask=case.retention_mask,
+    )
+    torch.testing.assert_close(metadata, case.metadata)
+    positions = _recompute_window(case, case.initial, 0, len(case.prompt))
+    torch.testing.assert_close(positions, case.expected)
+
+
+@pytest.mark.parametrize("sparse", [False, True])
+def test_multiple_videos_keep_independent_origins(sparse):
+    first = _video_case([[], [0, 5]], sparse=sparse)
+    second = _video_case([[], [], [1, 5]], sparse=sparse)
+    gap = [41, 42, 43]
+    offset = len(first.prompt) + len(gap)
+    second.placeholder = dataclasses.replace(
+        second.placeholder, offset=second.placeholder.offset + offset
+    )
+    second.feature.mm_position = second.placeholder
+    prompt = first.prompt + gap + second.prompt
+    initial, delta = Qwen3VLForConditionalGeneration._get_pruned_mrope_input_positions(
+        prompt, [second.feature, first.feature], first.config
+    )
+    next_position = int(first.expected.max()) + 1
+    expected = torch.cat(
+        [
+            first.expected,
+            torch.arange(len(gap)).expand(3, -1) + next_position,
+            second.expected + next_position + len(gap),
+        ],
+        dim=1,
+    )
+    positions = initial.clone()
+    for case in [first, second]:
+        case.delta = delta
+        positions = _recompute_window(case, positions, 0, len(prompt))
+    torch.testing.assert_close(positions, expected)
+    assert delta == int(expected.max()) + 1 - len(prompt)
+
+
+@pytest.mark.parametrize("height,width", [(4, 2), (2, 4), (5, 1)])
+@pytest.mark.parametrize("with_suffix", [False, True])
+def test_image_origin_and_reserved_delta(height, width, with_suffix):
+    placeholder = PlaceholderRange(0, 1)
+    feature = SimpleNamespace(
+        modality="image",
+        mm_position=placeholder,
+        data={"image_grid_thw": SimpleNamespace(data=torch.tensor([1, height, width]))},
+    )
+    prompt = [IMAGE_TOKEN_ID] + ([VISION_END_TOKEN_ID, 21] if with_suffix else [])
+    positions, delta = (
+        Qwen3VLForConditionalGeneration._get_pruned_mrope_input_positions(
+            prompt, [feature], DummyConfig()
+        )
+    )
+    # 第四通道为图像网格宽度，即使为 1 也不能当成帧开始标记。
+    embed = torch.tensor([[1, 2, 3, 4, 0, height - 1, 0, width, 0.0]])
+    cleaned, updated, actual_delta = (
+        Qwen3VLForConditionalGeneration.recompute_mrope_positions_with_layout(
+            [embed], positions, delta, 0, [MultiModalPositionSlice(placeholder, 0, 1)]
+        )
+    )
+    assert actual_delta == max(height, width) - 1
+    torch.testing.assert_close(updated[:, 0], torch.tensor([0, height - 1, 0]))
+    torch.testing.assert_close(updated[:, 1:], positions[:, 1:])
+    assert cleaned[0].shape == (1, 4)
+    _, repeated, _ = (
+        Qwen3VLForConditionalGeneration.recompute_mrope_positions_with_layout(
+            [embed], updated, delta, 0, [MultiModalPositionSlice(placeholder, 0, 1)]
+        )
+    )
+    torch.testing.assert_close(repeated, updated)
+
+
+@pytest.mark.parametrize("start,end", [(-1, 1), (2, 1), (0, 4)])
+def test_invalid_slice_bounds(start, end):
+    with pytest.raises(ValueError, match="slice bounds"):
+        MultiModalPositionSlice(PlaceholderRange(0, 3), start, end)
+
+
+def test_layout_validation_and_empty_inputs():
+    method = Qwen3VLForConditionalGeneration.recompute_mrope_positions_with_layout
+    positions = torch.arange(5).expand(3, -1).clone()
+    layout = MultiModalPositionSlice(PlaceholderRange(1, 2), 0, 2)
+    with pytest.raises(ValueError, match="position layout"):
+        method([torch.zeros(2, 9)], positions, 0, 0, [])
+    with pytest.raises(ValueError, match="rows do not match"):
+        method([torch.zeros(1, 9)], positions, 0, 0, [layout])
+    with pytest.raises(ValueError, match="outside the prompt"):
+        method(
+            [torch.zeros(2, 9)],
+            positions,
+            0,
+            0,
+            [MultiModalPositionSlice(PlaceholderRange(-1, 2), 0, 2)],
+        )
+    with pytest.raises(ValueError, match="invalid length"):
+        method(
+            [torch.zeros(2, 9)],
+            positions,
+            0,
+            0,
+            [MultiModalPositionSlice(PlaceholderRange(1, 2, torch.ones(3)), 0, 2)],
+        )
+    with pytest.raises(ValueError, match="5 position channels"):
+        method([torch.zeros(2, 4)], positions, 0, 0, [layout])
+    empty_layout = MultiModalPositionSlice(PlaceholderRange(5, 0), 0, 0)
+    cleaned, updated, delta = method(
+        [torch.zeros(0, 9)], positions, 3, 0, [empty_layout]
+    )
+    assert cleaned[0].shape == (0, 4)
+    torch.testing.assert_close(updated, positions)
+    assert delta == 3
+    empty, empty_delta = (
+        Qwen3VLForConditionalGeneration._get_pruned_mrope_input_positions(
+            [], [], DummyConfig()
+        )
+    )
+    assert empty.shape == (3, 0) and empty_delta == 0

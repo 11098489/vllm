@@ -218,6 +218,19 @@ class PlaceholderRange:
         return nested_tensors_equal(self.is_embed, other.is_embed)
 
 
+@dataclass(frozen=True)
+class MultiModalPositionSlice:
+    """媒体分片布局；start/end 是完整 placeholder 内的 token 偏移。"""
+
+    mm_position: PlaceholderRange
+    start: int
+    end: int
+
+    def __post_init__(self) -> None:
+        if not 0 <= self.start <= self.end <= self.mm_position.length:
+            raise ValueError("Invalid multimodal position slice bounds")
+
+
 NestedTensors: TypeAlias = Union[
     list["NestedTensors"],
     list["torch.Tensor"],
