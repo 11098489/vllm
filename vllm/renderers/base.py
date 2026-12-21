@@ -39,6 +39,7 @@ from vllm.multimodal.processing import BaseMultiModalProcessor
 from vllm.multimodal.processing import ProcessorInputs as MMProcessorInputs
 from vllm.multimodal.registry import MultiModalTimingRegistry
 from vllm.tokenizers import TokenizerLike
+from vllm.utils import request_timing
 from vllm.utils.async_utils import make_async
 from vllm.utils.counter import AtomicCounter
 from vllm.utils.torch_utils import set_default_torch_num_threads
@@ -1082,28 +1083,31 @@ class BaseRenderer(ABC, Generic[_T]):
         if tok_params is None:
             tok_params = self.default_chat_tok_params
 
-        rendered = [
-            self.render_messages_async(conversation, chat_params)
-            for conversation in conversations
-        ]
+        with request_timing.stage("chat_parse"):
+            rendered = [
+                self.render_messages_async(conversation, chat_params)
+                for conversation in conversations
+            ]
 
-        out_conversations = list[list["ConversationMessage"]]()
-        dict_prompts = list[DictPrompt]()
-        for conv, prompt in await asyncio.gather(*rendered):
-            out_conversations.append(conv)
-            dict_prompts.append(prompt)
+            out_conversations = list[list["ConversationMessage"]]()
+            dict_prompts = list[DictPrompt]()
+            for conv, prompt in await asyncio.gather(*rendered):
+                out_conversations.append(conv)
+                dict_prompts.append(prompt)
 
-        tok_prompts = await self.tokenize_prompts_async(dict_prompts, tok_params)
+        with request_timing.stage("tokenize"):
+            tok_prompts = await self.tokenize_prompts_async(dict_prompts, tok_params)
 
         self._apply_prompt_extras(tok_prompts, prompt_extras)
 
-        eng_prompts = await asyncio.gather(
-            *(
-                self.process_for_engine_async(
-                    p, arrival_time, skip_mm_cache=skip_mm_cache
+        with request_timing.stage("mm_preprocess"):
+            eng_prompts = await asyncio.gather(
+                *(
+                    self.process_for_engine_async(
+                        p, arrival_time, skip_mm_cache=skip_mm_cache
+                    )
+                    for p in tok_prompts
                 )
-                for p in tok_prompts
             )
-        )
 
         return out_conversations, eng_prompts

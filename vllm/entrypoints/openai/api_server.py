@@ -295,6 +295,11 @@ def build_app(
     # Add scaling middleware to check for scaling state
     app.add_middleware(ScalingMiddleware)
 
+    if envs.VLLM_REQUEST_TIMING_LOG:
+        from vllm.utils.request_timing import RequestTimingMiddleware
+
+        app.add_middleware(RequestTimingMiddleware)
+
     if "realtime" in supported_tasks:
         # Add WebSocket metrics middleware
         from vllm.entrypoints.speech_to_text.factories import (

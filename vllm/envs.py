@@ -76,6 +76,7 @@ if TYPE_CHECKING:
     VLLM_MEDIA_FETCH_MAX_RETRIES: int = 3
     VLLM_MEDIA_URL_ALLOW_REDIRECTS: bool = True
     VLLM_MEDIA_LOADING_THREAD_COUNT: int = 8
+    VLLM_REQUEST_TIMING_LOG: bool = False
     VLLM_MAX_AUDIO_CLIP_FILESIZE_MB: int = 25
     VLLM_MAX_AUDIO_DECODE_DURATION_S: int = 600
     VLLM_MAX_AUDIO_DECODE_BYTES: int = 268_435_456
@@ -983,6 +984,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Default is 8
     "VLLM_MEDIA_LOADING_THREAD_COUNT": lambda: int(
         os.getenv("VLLM_MEDIA_LOADING_THREAD_COUNT", "8")
+    ),
+    # Whether to log per-request timing stages outside engine metrics and
+    # return them under ``request_timing`` in the non-streaming chat
+    # completion response body. Default is False
+    "VLLM_REQUEST_TIMING_LOG": lambda: bool(
+        int(os.getenv("VLLM_REQUEST_TIMING_LOG", "0"))
     ),
     # Maximum filesize in MB for a single audio file when processing
     # speech-to-text requests. Files larger than this will be rejected.

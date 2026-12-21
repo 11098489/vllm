@@ -72,7 +72,7 @@ from vllm.renderers.embed_utils import (
     safe_load_prompt_embeds_async,
 )
 from vllm.transformers_utils.processor import get_video_processor_cls_name
-from vllm.utils import random_uuid
+from vllm.utils import random_uuid, request_timing
 from vllm.utils.collection_utils import is_list_of
 from vllm.utils.import_utils import LazyLoader
 
@@ -1277,14 +1277,14 @@ class AsyncMultiModalContentParser(BaseMultiModalContentParser):
         return self.parse_audio(audio_url, uuid)
 
     async def _video_with_uuid_async(self, video_url: str | None, uuid: str | None):
-        video = (
-            await self._connector.fetch_video_async(
-                video_url,
-                video_processor=self._tracker.video_processor_name,
-            )
-            if video_url
-            else None
-        )
+        if video_url:
+            with request_timing.stage("video_load"):
+                video = await self._connector.fetch_video_async(
+                    video_url,
+                    video_processor=self._tracker.video_processor_name,
+                )
+        else:
+            video = None
         return video, uuid
 
     def parse_video(self, video_url: str | None, uuid: str | None = None) -> None:

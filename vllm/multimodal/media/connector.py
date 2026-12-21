@@ -27,6 +27,7 @@ from vllm.exceptions import VLLMUnprocessableEntityError
 from vllm.logger import init_logger
 from vllm.multimodal.video import get_video_loader_backend_for_processor
 from vllm.utils.registry import ExtensionManager
+from vllm.utils.request_timing import bind_timer_context
 
 from .audio import AudioEmbeddingMediaIO, AudioMediaIO
 from .base import MediaIO, MediaWithBytes
@@ -440,7 +441,10 @@ class MediaConnector:
 
         if url_spec.scheme == "file":
             future = loop.run_in_executor(
-                global_thread_pool, self._load_file_url, url_spec, media_io
+                global_thread_pool,
+                bind_timer_context(self._load_file_url),
+                url_spec,
+                media_io,
             )
             return await future
         msg = "The URL must be either a HTTP, data or file URL."

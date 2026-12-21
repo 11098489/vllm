@@ -62,6 +62,11 @@ from vllm.renderers.online_renderer import OnlineRenderer
 from vllm.sampling_params import BeamSearchParams, SamplingParams
 from vllm.tokenizers import TokenizerLike
 from vllm.utils.collection_utils import as_list
+from vllm.utils.request_timing import (
+    mark_response_build_start,
+    note_engine_metrics,
+    set_request_id,
+)
 from vllm.utils.serial_utils import numpy2base64
 
 logger = init_logger(__name__)
@@ -264,6 +269,7 @@ class OpenAIServingChat(GenerateBaseServing):
         request_id = (
             f"chatcmpl-{self._base_request_id(raw_request, request.request_id)}"
         )
+        set_request_id(request_id)
 
         request_metadata = RequestResponseMetadata(request_id=request_id)
         if raw_request:
@@ -912,6 +918,9 @@ class OpenAIServingChat(GenerateBaseServing):
                 err_type="InternalServerError",
                 status_code=HTTPStatus.INTERNAL_SERVER_ERROR,
             )
+
+        note_engine_metrics(final_res.metrics)
+        mark_response_build_start()
 
         choices: list[ChatCompletionResponseChoice] = []
         total_reasoning_tokens = 0

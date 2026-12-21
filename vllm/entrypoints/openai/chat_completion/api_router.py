@@ -22,6 +22,7 @@ from vllm.entrypoints.serve.utils.api_utils import (
 )
 from vllm.entrypoints.serve.utils.orca_metrics import metrics_header
 from vllm.logger import init_logger
+from vllm.utils import request_timing
 
 logger = init_logger(__name__)
 
@@ -51,6 +52,7 @@ def batch_chat(request: Request) -> OpenAIServingChatBatch | None:
 @with_cancellation
 @load_aware_call
 async def create_chat_completion(request: ChatCompletionRequest, raw_request: Request):
+    request_timing.mark_http_recv_done()
     metrics_header_format = raw_request.headers.get(
         ENDPOINT_LOAD_METRICS_FORMAT_HEADER_LABEL, ""
     )
@@ -66,8 +68,10 @@ async def create_chat_completion(request: ChatCompletionRequest, raw_request: Re
         )
 
     elif isinstance(generator, ChatCompletionResponse):
+        content = generator.model_dump()
+        request_timing.inject_into_body(content)
         return JSONResponse(
-            content=generator.model_dump(),
+            content=content,
             headers=metrics_header(metrics_header_format),
         )
 

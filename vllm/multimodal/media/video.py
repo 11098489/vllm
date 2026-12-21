@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import time
 from functools import partial
 from pathlib import Path
 from typing import Any
@@ -11,6 +12,7 @@ from PIL import Image
 
 from vllm import envs
 from vllm.logger import init_logger
+from vllm.utils.request_timing import record_video_io
 
 from ..video import VIDEO_LOADER_REGISTRY
 from .base import MediaIO, MediaWithBytes
@@ -171,10 +173,17 @@ class VideoMediaIO(MediaIO[MediaWithBytes[tuple[npt.NDArray, dict[str, Any]]]]):
     def load_file(
         self, filepath: Path
     ) -> MediaWithBytes[tuple[npt.NDArray, dict[str, Any]]]:
+        t0 = time.perf_counter()
         with filepath.open("rb") as f:
             data = f.read()
+        read_s = time.perf_counter() - t0
 
-        return self.load_bytes(data)
+        t1 = time.perf_counter()
+        media = self.load_bytes(data)
+        decode_s = time.perf_counter() - t1
+
+        record_video_io(read_s, decode_s)
+        return media
 
     def encode_base64(
         self,
