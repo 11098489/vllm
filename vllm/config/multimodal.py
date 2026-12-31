@@ -292,6 +292,9 @@ class MultiModalConfig:
     which forgets its embeddings still fails fast in the frontend, with a clear
     error, rather than deep inside the model."""
 
+    mm_resize_num_workers: int = Field(default=1, ge=1)
+    """CPU resize workers for Qwen3-VL videos; 1 preserves the original path."""
+
     mm_ipc_gpu_memory_gb: float = Field(default=0, ge=0)
     """Amount of GPU memory (in GiB) sequestered on the engine's device for
     GPU-side multimodal work in the API-server (frontend) process, such as

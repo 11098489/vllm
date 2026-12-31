@@ -308,9 +308,16 @@ class OpenCVVideoBackendMixin:
         return api_pref
 
     @classmethod
-    def open_video_capture(cls, data: bytes) -> "cv2.VideoCapture":
+    def open_video_capture(
+        cls, data: bytes, num_ffmpeg_threads: int = 0
+    ) -> "cv2.VideoCapture":
         backend = cls.get_cv2_video_api()
-        cap = cv2.VideoCapture(BytesIO(data), backend, [])
+        params = (
+            [cv2.CAP_PROP_N_THREADS, num_ffmpeg_threads]
+            if num_ffmpeg_threads > 0
+            else []
+        )
+        cap = cv2.VideoCapture(BytesIO(data), backend, params)
         if not cap.isOpened():
             raise ValueError("Could not open video stream")
         return cap
@@ -1096,11 +1103,8 @@ class VideoBackend(
                 Only honored by the OpenCV codec.
             backend: Decoding codec — ``"opencv"``, ``"pyav"``,
                 ``"torchcodec"``, ``"pynvvideocodec"`` or ``"deepstream"``.
-            num_ffmpeg_threads: Number of FFmpeg decoding threads, only used by
-                TorchCodec: ``0`` (default) relies on the FFmpeg default value
-                which is ``min(cpu_count + 1, 16)``.
-                OpenCV will always use ``min(cpu_count, 16)`` while pyav will
-                always use ``min(cpu_count, (height + 15) / 16)``.
+            num_ffmpeg_threads: Number of FFmpeg decoding threads for OpenCV
+                and TorchCodec. ``0`` (default) preserves backend defaults.
             seek_mode: Seek mode for the TorchCodec decoder, only used by
                 TorchCodec: ``"exact"`` (default) guarantees frame-accurate
                 sampling by scanning the file on creation, while
@@ -1119,7 +1123,9 @@ class VideoBackend(
         )
 
         if backend == "opencv":
-            cap = cls.open_video_capture(data)
+            cap = cls.open_video_capture(
+                data, num_ffmpeg_threads=num_ffmpeg_threads
+            )
             _check_frame_pixel_limit(
                 int(cap.get(cv2.CAP_PROP_FRAME_WIDTH)),
                 int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT)),

@@ -964,11 +964,19 @@ class Qwen3VLProcessingInfo(Qwen2VLProcessingInfo):
         return self.ctx.get_hf_config(Qwen3VLConfig)
 
     def get_hf_processor(self, **kwargs: object) -> Qwen3VLProcessor:
-        return self.ctx.get_hf_processor(
+        processor = self.ctx.get_hf_processor(
             Qwen3VLProcessor,
             use_fast=kwargs.pop("use_fast", True),
             **kwargs,
         )
+        workers = self.ctx.get_mm_config().mm_resize_num_workers
+        if workers == 1:
+            return processor
+        from vllm.transformers_utils.processors.qwen3_vl_resize import (
+            parallel_qwen3_vl_processor,
+        )
+
+        return parallel_qwen3_vl_processor(processor, workers)
 
     def get_image_processor(self, **kwargs: object) -> Qwen2VLImageProcessor:
         return self.get_hf_processor(**kwargs).image_processor

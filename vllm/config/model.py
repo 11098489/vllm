@@ -399,6 +399,7 @@ class ModelConfig:
     extract_vit_attention_score: InitVar[bool | None] = None
     vit_attention_score_layer_index: InitVar[int | None] = None
     mm_tensor_ipc: InitVar[MMTensorIPC] = None
+    mm_resize_num_workers: InitVar[int] = 1
     mm_ipc_gpu_memory_gb: InitVar[float | None] = None
     mm_device_do_normalize: InitVar[bool | None] = None
     mm_processor_device: InitVar[MMProcessorDevice | None] = None
@@ -449,6 +450,7 @@ class ModelConfig:
             "interleave_mm_strings",
             "skip_mm_profiling",
             "mm_ipc_gpu_memory_gb",
+            "mm_resize_num_workers",
         }
 
         from vllm.config.utils import get_hash_factors, hash_factors
@@ -536,6 +538,7 @@ class ModelConfig:
         extract_vit_attention_score: bool | None,
         vit_attention_score_layer_index: int | None,
         mm_tensor_ipc: MMTensorIPC,
+        mm_resize_num_workers: int,
         mm_ipc_gpu_memory_gb: float | None,
         mm_device_do_normalize: bool | None,
         mm_processor_device: MMProcessorDevice | None,
@@ -804,6 +807,7 @@ class ModelConfig:
                 extract_vit_attention_score=extract_vit_attention_score,
                 vit_attention_score_layer_index=vit_attention_score_layer_index,
                 mm_tensor_ipc=mm_tensor_ipc,
+                mm_resize_num_workers=mm_resize_num_workers,
                 mm_ipc_gpu_memory_gb=mm_ipc_gpu_memory_gb,
                 mm_device_do_normalize=self._resolve_mm_device_do_normalize(
                     mm_device_do_normalize
